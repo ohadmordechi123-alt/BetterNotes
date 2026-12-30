@@ -1706,7 +1706,7 @@
           </svg>
         <span>Insert Image</span></button>
     <div class="menu-divider"></div>
-    <button class="tool-btn" id="btn-auto-straighten" type="button" role="switch" aria-checked="false" title="Level horizontal handwriting after each stroke" aria-label="Auto-Straighten Text">
+    <button class="tool-btn" id="btn-auto-straighten" type="button" role="switch" aria-checked="false" title="Straighten a whole handwritten word after a short pause; math-like marks are left alone" aria-label="Auto-Straighten Text">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16M4 16h16"/><path d="m7 12 2 2 4-4"/></svg><span>Auto-Straighten Text</span><i class="menu-switch" aria-hidden="true"></i>
     </button>
     <button class="tool-btn" id="btn-delete-page" type="button" title="Move current page to Recently Deleted" aria-label="Delete Current Page">
@@ -3648,7 +3648,7 @@
         return null;
       }
       async function replaceLibrary(notes,selected,folders,assets=null,trashItems=recentlyDeleted,keepEditor=false){
-        flushPendingCharacterStraighten();
+        flushPendingWordStraighten();
         if(exclusive || storageBlocked)throw Error('Cannot save changes');
         cancelSaveTimer();saveAttemptSerial++;writing=false;exclusive=true;document.body.inert=true;
         try{
@@ -3899,65 +3899,134 @@
       }
       function strokeBox(item) { return item.bbox||itemBounds(item); }
       function median(values) { const a=values.slice().sort((x,y)=>x-y);return a.length?a[Math.floor(a.length/2)]:0; }
-      function isClosedInk(item) {
-        const points=item?.points||[],b=strokeBox(item),w=b.maxX-b.minX,h=b.maxY-b.minY;
-        return points.length>5&&distance(points[0],points[points.length-1])<Math.hypot(w,h)*.22&&Math.max(w,h)<Math.min(w,h)*1.9;
+      function handwritingStroke(item) {
+        if (!item || item.kind !== 'freehand' || item.tool !== 'pen' || item.shape ||
+            item.cuts?.length || !Array.isArray(item.points) || item.points.length < 2) return false;
+        const b = strokeBox(item), w = b.maxX - b.minX, h = b.maxY - b.minY;
+        return Math.max(w, h) >= 4 && w <= 560 && h <= 150;
       }
-      function letterStroke(item) {
-        if(!item||item.kind!=='freehand'||item.tool!=='pen'||item.shape||item.cuts?.length||!Array.isArray(item.points)||item.points.length<3||isClosedInk(item))return false;
-        const b=strokeBox(item),w=b.maxX-b.minX,h=b.maxY-b.minY;
-        return w>=4&&h>=4&&w<=112&&h<=132;
+      function combineBoxes(a, b) {
+        return {minX:Math.min(a.minX,b.minX),minY:Math.min(a.minY,b.minY),
+          maxX:Math.max(a.maxX,b.maxX),maxY:Math.max(a.maxY,b.maxY)};
       }
-      function combineBoxes(a,b) { return {minX:Math.min(a.minX,b.minX),minY:Math.min(a.minY,b.minY),maxX:Math.max(a.maxX,b.maxX),maxY:Math.max(a.maxY,b.maxY)}; }
-      function boxGap(a,b) {
-        const dx=Math.max(0,a.minX-b.maxX,b.minX-a.maxX),dy=Math.max(0,a.minY-b.maxY,b.minY-a.maxY);
+      function boxGap(a, b) {
+        const dx=Math.max(0,a.minX-b.maxX,b.minX-a.maxX);
+        const dy=Math.max(0,a.minY-b.maxY,b.minY-a.maxY);
         return Math.hypot(dx,dy);
       }
-      function characterStrokeCluster(page,target,blocked=new Set()) {
-        if(!letterStroke(target))return [];
-        const t=Number(target.createdAt)||Date.now(),eligible=page.strokes.filter(item=>item.id!==target.id&&!blocked.has(item.id)&&!item.autoStraightened&&letterStroke(item)&&item.createdAt>0&&item.createdAt<=t&&t-item.createdAt<=350);
-        const cluster=[target];let box=strokeBox(target),changed=true;
-        while(changed) {
-          changed=false;
-          for(const item of eligible) {
-            if(cluster.some(s=>s.id===item.id))continue;
-            const b=strokeBox(item),next=combineBoxes(box,b),width=next.maxX-next.minX,height=next.maxY-next.minY;
-            const maxWidth=clamp(Math.max(height*1.1,26),26,48);
-            if(width>maxWidth||height>96||boxGap(box,b)>28)continue;
-            const cx=(b.minX+b.maxX-box.minX-box.maxX)/2,cy=(b.minY+b.maxY-box.minY-box.maxY)/2;
-            if(Math.abs(cx)>58||Math.abs(cy)>82)continue;
-            cluster.push(item);box=next;changed=true;
+      function wordStrokeCluster(page, target) {
+        if (!handwritingStroke(target)) return [];
+        const tb = strokeBox(target);
+        const nearby = page.strokes.filter(item => {
+          if (!handwritingStroke(item)) return false;
+          const b = strokeBox(item);
+          return Math.abs((b.minX+b.maxX-tb.minX-tb.maxX)/2) <= 560 &&
+            Math.abs((b.minY+b.maxY-tb.minY-tb.maxY)/2) <= 135 &&
+            (!item.createdAt || !target.createdAt || Math.abs(item.createdAt-target.createdAt) <= 30000);
+        });
+        if (!nearby.some(item => item.id === target.id)) nearby.push(target);
+        const heights = nearby.map(item => {
+          const b = strokeBox(item); return b.maxY - b.minY;
+        }).filter(h => h >= 10 && h <= 150);
+        const lineHeight = Math.max(22, median(heights) || 42);
+        const gapLimit = clamp(lineHeight * .46, 12, 32);
+        const cluster = [target], used = new Set([target.id]);
+        for (let cursor = 0; cursor < cluster.length; cursor++) {
+          const current = cluster[cursor], a = strokeBox(current);
+          for (const item of nearby) {
+            if (used.has(item.id)) continue;
+            const b = strokeBox(item);
+            const dx = Math.max(0, a.minX-b.maxX, b.minX-a.maxX);
+            const verticalCenters = Math.abs((a.minY+a.maxY-b.minY-b.maxY)/2);
+            const timeGap = current.createdAt && item.createdAt
+              ? Math.abs(current.createdAt-item.createdAt) : 0;
+            if (dx > gapLimit || verticalCenters > lineHeight * .92 ||
+                boxGap(a,b) > lineHeight * .95 ||
+                (timeGap > 900 && dx > lineHeight * .2)) continue;
+            used.add(item.id); cluster.push(item);
           }
         }
         return cluster;
       }
-      function principalInkAngle(item) {
-        const points=item.points||[];if(points.length<3)return null;
-        let mx=0,my=0;for(const p of points){mx+=p.x;my+=p.y;}mx/=points.length;my/=points.length;
-        let xx=0,yy=0,xy=0;for(const p of points){const x=p.x-mx,y=p.y-my;xx+=x*x;yy+=y*y;xy+=x*y;}
-        return .5*Math.atan2(2*xy,xx-yy);
-      }
-      function wrapAxisAngle(angle) { while(angle>Math.PI/2)angle-=Math.PI;while(angle< -Math.PI/2)angle+=Math.PI;return angle; }
       function nearlyStraight(item) {
         const points=item.points||[];if(points.length<2)return false;
         let length=0;for(let i=1;i<points.length;i++)length+=distance(points[i-1],points[i]);
-        const chord=distance(points[0],points[points.length-1]);return chord>14&&length/chord<1.12;
+        const chord=distance(points[0],points[points.length-1]);
+        return chord>12 && length/chord<1.16;
       }
-      function isMathOperatorCluster(cluster) {
-        if(cluster.length!==2||!cluster.every(nearlyStraight))return false;
-        const a=strokeBox(cluster[0]),b=strokeBox(cluster[1]),aw=a.maxX-a.minX,ah=a.maxY-a.minY,bw=b.maxX-b.minX,bh=b.maxY-b.minY;
-        const angle=item=>{const p=item.points;return Math.atan2(p[p.length-1].y-p[0].y,p[p.length-1].x-p[0].x);};
-        const diff=Math.abs(wrapAxisAngle(angle(cluster[0])-angle(cluster[1]))),perpendicular=Math.abs(diff-Math.PI/2)<Math.PI/9;
-        if(perpendicular) {
-          const cx=(Math.min(a.minX,b.minX)+Math.max(a.maxX,b.maxX))/2,cy=(Math.min(a.minY,b.minY)+Math.max(a.maxY,b.maxY))/2;
-          const centers=[[(a.minX+a.maxX)/2,(a.minY+a.maxY)/2],[(b.minX+b.maxX)/2,(b.minY+b.maxY)/2]];
-          const balanced=centers.every(([x,y])=>Math.abs(x-cx)<Math.max(aw,bw)*.3&&Math.abs(y-cy)<Math.max(ah,bh)*.3);
-          if(balanced)return true;
+      function isMathOperatorWord(cluster) {
+        const lines = cluster.filter(nearlyStraight).map(item => {
+          const b=strokeBox(item),w=b.maxX-b.minX,h=b.maxY-b.minY;
+          const p=item.points,dx=p[p.length-1].x-p[0].x,dy=p[p.length-1].y-p[0].y;
+          return {item,b,w,h,cx:(b.minX+b.maxX)/2,cy:(b.minY+b.maxY)/2,
+            horizontal:w>h*2.4,vertical:h>w*2.4,angle:Math.atan2(dy,dx)};
+        }).filter(line => Math.max(line.w,line.h)>12);
+        for (let i=0;i<lines.length;i++) for (let j=i+1;j<lines.length;j++) {
+          const a=lines[i],b=lines[j],ratio=Math.min(a.w,b.w)/Math.max(1,Math.max(a.w,b.w));
+          const cross=(a.horizontal&&b.vertical)||(a.vertical&&b.horizontal);
+          if (cross) {
+            const h=a.horizontal?a:b,v=a.vertical?a:b;
+            if (Math.abs(h.cy-v.cy)<=Math.max(8,v.h*.18) &&
+                Math.abs(v.cx-h.cx)<=Math.max(8,h.w*.18) &&
+                v.cx>=h.b.minX-4&&v.cx<=h.b.maxX+4 &&
+                h.cy>=v.b.minY-4&&h.cy<=v.b.maxY+4) return true;
+          }
+          const angleGap=Math.abs(a.angle-b.angle);
+          const crossingLines=Math.abs(angleGap-Math.PI/2)<Math.PI/9 &&
+            Math.abs(a.cx-b.cx)<Math.max(a.w,a.h,b.w,b.h)*.28 &&
+            Math.abs(a.cy-b.cy)<Math.max(a.w,a.h,b.w,b.h)*.28;
+          if (crossingLines && cluster.length<=2) return true;
+          const parallelHorizontal=a.horizontal&&b.horizontal&&ratio>.58&&
+            Math.abs(a.cy-b.cy)>=3&&Math.abs(a.cy-b.cy)<=34&&
+            Math.abs(a.cx-b.cx)<=Math.max(a.w,b.w)*.28;
+          if (parallelHorizontal) return true;
         }
-        const horizontalA=aw>ah*2.2,horizontalB=bw>bh*2.2;
-        const similarWidth=Math.min(aw,bw)/Math.max(aw,bw)>.62;
-        const separated=Math.abs((a.minY+a.maxY-b.minY-b.maxY)/2)>5&&Math.abs((a.minY+a.maxY-b.minY-b.maxY)/2)<34;
-        return horizontalA&&horizontalB&&similarWidth&&separated;
+        const loneLine=cluster.length === 1 && lines.length === 1 &&
+          Math.max(lines[0].w,lines[0].h)>16 &&
+          (lines[0].horizontal || lines[0].vertical ||
+            Math.max(lines[0].w,lines[0].h)>Math.min(lines[0].w,lines[0].h)*1.7);
+        if(loneLine)return true;
+        const bar=lines.find(line=>line.horizontal&&line.w>18);
+        if(bar) {
+          const above=cluster.some(item=>item!==bar.item&&(strokeBox(item).minY+strokeBox(item).maxY)/2<bar.cy-4);
+          const below=cluster.some(item=>item!==bar.item&&(strokeBox(item).minY+strokeBox(item).maxY)/2>bar.cy+4);
+          if(above&&below)return true;
+        }
+        return false;
+      }
+      function estimateWordTilt(cluster, box) {
+        const width=box.maxX-box.minX,height=box.maxY-box.minY;
+        if(width<18)return 0;
+        const strokeBaselines=cluster.map(item=>{
+          const b=strokeBox(item);return {x:(b.minX+b.maxX)/2,y:b.maxY,h:b.maxY-b.minY};
+        }).filter(sample=>sample.h>=Math.max(10,height*.25));
+        const strokeSlopes=[];
+        for(let i=0;i<strokeBaselines.length;i++)for(let j=i+1;j<strokeBaselines.length;j++){
+          const dx=strokeBaselines[j].x-strokeBaselines[i].x;
+          if(Math.abs(dx)>=Math.max(8,width*.1))
+            strokeSlopes.push((strokeBaselines[j].y-strokeBaselines[i].y)/dx);
+        }
+        if(strokeSlopes.length)return Math.atan(median(strokeSlopes));
+        const step=clamp(height*.52,14,58);
+        const count=clamp(Math.ceil(width/step),2,16);
+        const bins=Array.from({length:count},()=>[]);
+        for(const item of cluster)for(const p of item.points||[]){
+          const index=clamp(Math.floor((p.x-box.minX)/Math.max(1,width)*count),0,count-1);
+          bins[index].push(p.y);
+        }
+        const baseline=[];
+        for(let i=0;i<bins.length;i++){
+          if(bins[i].length<2)continue;
+          bins[i].sort((a,b)=>a-b);
+          baseline.push({x:box.minX+(i+.5)*width/count,
+            y:bins[i][Math.floor((bins[i].length-1)*.78)]});
+        }
+        const slopes=[];
+        for(let i=0;i<baseline.length;i++)for(let j=i+1;j<baseline.length;j++){
+          const dx=baseline[j].x-baseline[i].x;
+          if(dx>=Math.max(8,width*.12))slopes.push((baseline[j].y-baseline[i].y)/dx);
+        }
+        return slopes.length ? Math.atan(median(slopes)) : 0;
       }
       function transformInkItem(item,angle,cx,cy,dy=0) {
         if(!item||item.kind!=='freehand'||item.shape||!Array.isArray(item.points))return item;
@@ -3965,35 +4034,33 @@
         const points=item.points.map(p=>{const x=p.x-cx,y=p.y-cy;return {...p,x:cx+x*c-y*sn,y:cy+x*sn+y*c+dy};});
         return measured({...item,points,autoStraightened:true});
       }
-      function nearestCharacterBaseline(page,cluster,clusterStartIndex) {
+      function nearestWordBaseline(page,cluster,clusterStartIndex) {
         const box=cluster.reduce((b,item)=>b?combineBoxes(b,strokeBox(item)):strokeBox(item),null);
         const candidates=page.strokes.slice(0,clusterStartIndex).filter(item=>{
-          if(item.kind!=='freehand'||item.tool!=='pen'||item.shape||isClosedInk(item))return false;
-          const b=strokeBox(item),gap=box.minX-b.maxX,cy=(b.minY+b.maxY)/2,ncy=(box.minY+box.maxY)/2;
-          return gap>=-8&&gap<=170&&Math.abs(cy-ncy)<140&&(b.maxX-b.minX>10||b.maxY-b.minY>10);
-        }).sort((a,b)=>strokeBox(b).maxX-strokeBox(a).maxX);
-        if(!candidates.length)return null;
-        const nearest=candidates[0],nb=strokeBox(nearest),time=Number(nearest.createdAt)||0;
-        const cohort=candidates.filter(item=>{
-          const b=strokeBox(item),age=time&&item.createdAt?Math.abs(item.createdAt-time):0;
-          return age<=360&&boxGap(nb,b)<=50&&Math.max(b.maxX,nb.maxX)-Math.min(b.minX,nb.minX)<=90;
-        }).slice(0,5);
-        const bases=cohort.map(item=>strokeBox(item).maxY).filter(Number.isFinite);
-        return bases.length?median(bases):null;
+          if(!handwritingStroke(item))return false;
+          const b=strokeBox(item);
+          const gap=Math.min(Math.abs(box.minX-b.maxX),Math.abs(b.minX-box.maxX));
+          const cy=(b.minY+b.maxY)/2,ncy=(box.minY+box.maxY)/2;
+          return gap<=190&&Math.abs(cy-ncy)<135;
+        }).sort((a,b)=>{
+          const gap=item=>{const x=strokeBox(item);return Math.min(Math.abs(box.minX-x.maxX),Math.abs(x.minX-box.maxX));};
+          return gap(a)-gap(b);
+        }).slice(0,7);
+        return candidates.length?median(candidates.map(item=>strokeBox(item).maxY)):null;
       }
-      let straightenTimer=0,pendingStraighten=null;
-      function scheduleCharacterStraighten(noteId,pageId,strokeId) {
+      let straightenTimer=0,pendingWordStraighten=null;
+      function scheduleWordStraighten(noteId,pageId,strokeId) {
         if(!state.autoStraighten)return;
-        if(pendingStraighten&&(pendingStraighten.noteId!==noteId||pendingStraighten.pageId!==pageId)){
-          clearTimeout(straightenTimer);applyPendingCharacterStraighten();
+        if(pendingWordStraighten&&(pendingWordStraighten.noteId!==noteId||pendingWordStraighten.pageId!==pageId)){
+          clearTimeout(straightenTimer);applyPendingWordStraighten();
         }
-        if(!pendingStraighten)pendingStraighten={noteId,pageId,strokeIds:[]};
-        if(!pendingStraighten.strokeIds.includes(strokeId))pendingStraighten.strokeIds.push(strokeId);
-        clearTimeout(straightenTimer);straightenTimer=setTimeout(applyPendingCharacterStraighten,300);
+        if(!pendingWordStraighten)pendingWordStraighten={noteId,pageId,strokeIds:[]};
+        if(!pendingWordStraighten.strokeIds.includes(strokeId))pendingWordStraighten.strokeIds.push(strokeId);
+        clearTimeout(straightenTimer);straightenTimer=setTimeout(applyPendingWordStraighten,700);
       }
-      function flushPendingCharacterStraighten() {
-        if(!pendingStraighten)return;
-        clearTimeout(straightenTimer);straightenTimer=0;applyPendingCharacterStraighten();
+      function flushPendingWordStraighten() {
+        if(!pendingWordStraighten)return;
+        clearTimeout(straightenTimer);straightenTimer=0;applyPendingWordStraighten();
       }
       function applyHistoryStraighten(pageId,transforms) {
         for(const stack of [state.undoStack,state.redoStack])for(const entry of stack){
@@ -4006,38 +4073,34 @@
           if(changed){const pages=entry.doc.pages.slice();pages[index]={...oldPage,strokes};entry.doc={...entry.doc,pages};}
         }
       }
-      function applyPendingCharacterStraighten() {
+      function applyPendingWordStraighten() {
         straightenTimer=0;
-        if(!pendingStraighten)return;
-        if(action||gesture){straightenTimer=setTimeout(applyPendingCharacterStraighten,60);return;}
-        const pending=pendingStraighten;pendingStraighten=null;
+        if(!pendingWordStraighten)return;
+        if(action||gesture){straightenTimer=setTimeout(applyPendingWordStraighten,60);return;}
+        const pending=pendingWordStraighten;pendingWordStraighten=null;
         if(!state.autoStraighten||pending.noteId!==activeNoteId)return;
         const pageIndex=state.doc.pages.findIndex(page=>page.id===pending.pageId);
         if(pageIndex<0)return;
         let page=state.doc.pages[pageIndex];const processed=new Set(),transforms=new Map();
         for(const strokeId of pending.strokeIds.slice().reverse()) {
           const target=page.strokes.find(item=>item.id===strokeId);
-          if(!target||processed.has(target.id)||target.autoStraightened)continue;
-          const cluster=characterStrokeCluster(page,target,processed);
-          if(!cluster.length)continue;
-          for(const item of cluster)processed.add(item.id);
-          if(isMathOperatorCluster(cluster))continue;
-          const angles=[];
-          for(const item of cluster) {
-            const b=strokeBox(item),w=b.maxX-b.minX,h=b.maxY-b.minY,axisAngle=principalInkAngle(item);
-            if(axisAngle===null||Math.max(w,h)<12)continue;
-            if(h>w*1.2)angles.push(wrapAxisAngle(axisAngle-Math.PI/2));
-            else if(w>h*1.2)angles.push(wrapAxisAngle(axisAngle));
+          if(!target||processed.has(target.id))continue;
+          const cluster=wordStrokeCluster(page,target);
+          if(cluster.length<2) {
+            const b=strokeBox(target);
+            if(cluster.length===0 || b.maxX-b.minX<35)continue;
           }
-          const tilt=angles.length?median(angles):0;
-          const angle=Math.abs(tilt)>=.012&&Math.abs(tilt)<=Math.PI/12?-tilt:0;
+          for(const item of cluster)processed.add(item.id);
+          if(isMathOperatorWord(cluster))continue;
           const box=cluster.reduce((b,item)=>b?combineBoxes(b,strokeBox(item)):strokeBox(item),null);
+          const tilt=estimateWordTilt(cluster,box);
+          const angle=Math.abs(tilt)>=.012&&Math.abs(tilt)<=Math.PI/12?-tilt:0;
           const cx=(box.minX+box.maxX)/2,cy=(box.minY+box.maxY)/2;
           const rotated=cluster.map(item=>transformInkItem(item,angle,cx,cy,0));
           const base=median(rotated.map(strokeBox).map(b=>b.maxY));
           const firstIndex=Math.min(...cluster.map(item=>page.strokes.findIndex(s=>s.id===item.id)));
-          const neighborBase=nearestCharacterBaseline(page,cluster,firstIndex);
-          const shiftY=Number.isFinite(neighborBase)?clamp(neighborBase-base,-9,9):0;
+          const neighborBase=nearestWordBaseline(page,cluster,firstIndex);
+          const shiftY=Number.isFinite(neighborBase)?clamp(neighborBase-base,-14,14):0;
           if(!angle&&Math.abs(shiftY)<1.25)continue;
           const replacements=new Map();
           for(const item of cluster){
@@ -4071,7 +4134,7 @@
       }
       function restoreHistory(redo=false) {
         if(!ready || exclusive || state.lockedActive || gesture || !notesPanel.hidden)return;
-        flushPaperInput();flushPendingCharacterStraighten();
+        flushPaperInput();flushPendingWordStraighten();
         stopMotion();if(action){cancelAction();return;}
         insertNext=false;
         const from=redo?state.redoStack:state.undoStack;
@@ -4778,7 +4841,7 @@
           if(item.shape && straight(item.shape) && distance(...endpoints(item.shape))<2) return;
           const insertedIndex=appendItem(a.i,item);
           if(item.shape) selectItems(insertedIndex,[item]);
-          else if(item.kind==='freehand'&&item.tool==='pen')scheduleCharacterStraighten(activeNoteId,state.doc.pages[a.i]?.id,item.id);
+          else if(item.kind==='freehand'&&item.tool==='pen')scheduleWordStraighten(activeNoteId,state.doc.pages[a.i]?.id,item.id);
         }
       }
 
@@ -5959,7 +6022,7 @@
       }
       function switchToNote(id) {
         if(id===activeNoteId){setNotesPanelOpen(false);return;}
-        flushPendingCharacterStraighten();
+        flushPendingWordStraighten();
         const next=notesLibrary.find(note=>note.id===id);
         if(!next) return;
         syncCurrentNote();installNote(next);setNotesPanelOpen(false);saveNow(true);
@@ -5985,7 +6048,7 @@
         if(!note)return;
         if(notesLibrary.length<=1) { showToast('Keep at least one notebook'); return; }
         if(!window.confirm(`Move “${note.title}” to Recently Deleted? It can be restored for 30 days.`)) return;
-        flushPendingCharacterStraighten();syncCurrentNote();
+        flushPendingWordStraighten();syncCurrentNote();
         const saved=JSON.parse(JSON.stringify(note));
         recentlyDeleted.unshift({id:uid('trash'),type:'notebook',deletedAt:Date.now(),note:saved});
         
@@ -5996,7 +6059,7 @@
         showToast('Notebook moved to Recently Deleted');
       }
       function deleteCurrentPage() {
-        flushPendingCharacterStraighten();
+        flushPendingWordStraighten();
         if(state.lockedActive)return;
         const note=currentNoteRecord(),index=state.activePageIndex,page=state.doc.pages[index];
         if(!note||!page)return;
@@ -6021,6 +6084,7 @@
           if(notesLibrary.some(n=>n.id===note.id))note.id=uid('note');
           note.folderId=notebookFolders.some(f=>f.id===note.folderId)?note.folderId:'';
           note.parentId=notesLibrary.some(n=>n.id===note.parentId)?note.parentId:null;
+          note.updatedAt=Math.max(Date.now(),(entry.deletedAt||0)+1,(note.updatedAt||0)+1);
           notesLibrary.unshift(note);touchBook(note);recentlyDeleted=recentlyDeleted.filter(item=>item.id!==id);
           needsSave=true;saveNow(true);renderNotesList();showToast('Notebook restored');return;
         }
@@ -6075,7 +6139,7 @@
         const note=currentNoteRecord();
         if(!note || note.locked || state.lockedActive || exclusive)return;
         if(!crypto?.subtle) {showToast('Locking requires Safari on HTTPS or localhost');return;}
-        flushPendingCharacterStraighten();
+        flushPendingWordStraighten();
         const pin=window.prompt('Choose a PIN or passcode for this note');
         if(pin===null || pin.length<4) {if(pin!==null)showToast('Use at least 4 characters');return;}
         const confirmPin=window.prompt('Enter the PIN again');
@@ -6296,7 +6360,7 @@
         if(exclusive)return;
         const scope=workspaceScope;
         try {
-          flushPaperInput();flushPendingCharacterStraighten();syncCurrentNote();
+          flushPaperInput();flushPendingWordStraighten();syncCurrentNote();
           const snapshot=JSON.parse(JSON.stringify({activeNoteId,notes:notesLibrary,folders:notebookFolders,trash:recentlyDeleted}));
           const trashIds=snapshot.trash.flatMap(entry=>entry.type==='notebook'?collectNoteAttachmentIds(entry.note):documentAttachmentIds({pages:[entry.page]}));
           const files=Object.create(null);
@@ -6381,7 +6445,7 @@
       btnImportBackup.onclick=()=>backupFileInput.click();
       btnExportAllBackups.onclick=exportFullBackup;
       btnRestoreBackup.onclick=()=>backupFileInput.click();
-      btnAutoStraighten.onclick=()=>{if(state.autoStraighten)flushPendingCharacterStraighten();state.autoStraighten=!state.autoStraighten;btnAutoStraighten.setAttribute('aria-checked',String(state.autoStraighten));savePreferences();showToast(state.autoStraighten?'Auto-Straighten Text on':'Auto-Straighten Text off');};
+      btnAutoStraighten.onclick=()=>{if(state.autoStraighten)flushPendingWordStraighten();state.autoStraighten=!state.autoStraighten;btnAutoStraighten.setAttribute('aria-checked',String(state.autoStraighten));savePreferences();showToast(state.autoStraighten?'Auto-Straighten Text on':'Auto-Straighten Text off');};
       btnDeletePage.onclick=deleteCurrentPage;
       btnTrash.onclick=()=>setLibraryView(!showingTrash);
       backupFileInput.addEventListener('change',()=>{const file=backupFileInput.files?.[0];backupFileInput.value='';if(file)importFullBackup(file);});
@@ -6420,7 +6484,7 @@
       btnPaperMenu.onclick=()=>{
         if(!ready||state.lockedActive||exclusive)return;
         if(state.paperMenuOpen){closePaper();return;}
-        stopMotion();forgetFingers();cancelAction();flushPendingCharacterStraighten();
+        stopMotion();forgetFingers();cancelAction();flushPendingWordStraighten();
         clearSelection();closeShareSheet();
         state.paperMenuOpen=true;btnPaperMenu.classList.add('active');syncPaperPicker();
       };
@@ -6706,7 +6770,7 @@
       window.addEventListener('blur',resetPointers);
       function emergencyExitFlush(){
         if(!ready||storageBlocked||exclusive)return;
-        flushPaperInput();flushPendingCharacterStraighten();
+        flushPaperInput();flushPendingWordStraighten();
         if(!needsSave && !writing)return;
         cancelSaveTimer();syncCurrentNote();
         try{
@@ -6779,6 +6843,13 @@
           syncCurrentNote();
           return {notes: notesLibrary, folders: notebookFolders, trash: recentlyDeleted,
             activeNoteId, revision};
+        },
+        flushLocalSave: async () => {
+          if (!ready || exclusive || storageBlocked || action || gesture) return false;
+          const saved = await saveNow(true);
+          if (saved === false) return false;
+          try { await libraryWriteChain; } catch (_) { return false; }
+          return !needsSave;
         },
         readAttachment: id => readMedia(id),
         applyRemoteLibrary: async ({notes, folders, activeNoteId: nextActiveId, assets}) => {
@@ -6866,7 +6937,7 @@
     import {
       initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
       persistentSingleTabManager, memoryLocalCache,
-      collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch, onSnapshot
+      collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch, onSnapshot, query, where
     } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
     // ======================================================================
@@ -6922,6 +6993,8 @@
     let initialSyncDone = false;
     let syncRunning = false;
     let syncQueued = false;
+    let queuedSyncKind = "upload";
+    let activeSyncPromise = null;
     let uploadTimer = 0;
     let pullTimer = 0;
     let unsubscribers = [];
@@ -7020,8 +7093,9 @@
     // those notebooks become theirs and upload. Never copies between users.
     async function migrateGuestLibraryTo(uid) {
       const suffix = ":" + uid;
+      let dbHandle = null;
       try {
-        const dbHandle = await openLocalDb();
+        dbHandle = await openLocalDb();
         const scoped = await idbRequest(dbHandle, "readonly",
           store => store.get(":betternotes:library:3" + suffix));
         const guest = await idbRequest(dbHandle, "readonly",
@@ -7055,8 +7129,11 @@
           } catch (_) {}
         }
         dbHandle.close();
+        return true;
       } catch (error) {
+        try { dbHandle?.close(); } catch (_) {}
         console.warn("BetterNotes: guest library migration skipped", error);
+        return false;
       }
     }
 
@@ -7077,7 +7154,18 @@
     }
     function splitChunks(text) {
       const chunks = [];
-      for (let i = 0; i < text.length; i += CHUNK_SIZE) chunks.push(text.slice(i, i + CHUNK_SIZE));
+      for (let start = 0; start < text.length;) {
+        let end = Math.min(text.length, start + CHUNK_SIZE);
+        // Keep UTF-16 surrogate pairs together so no chunk stores half of an
+        // emoji or another non-BMP character as invalid text.
+        if (end < text.length && end > start) {
+          const last = text.charCodeAt(end - 1), next = text.charCodeAt(end);
+          if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF)
+            end = end - start > 1 ? end - 1 : end + 1;
+        }
+        chunks.push(text.slice(start, end));
+        start = end;
+      }
       return chunks.length ? chunks : [""];
     }
     function waitForBridge(timeoutMs = 15000) {
@@ -7099,59 +7187,127 @@
       return collection(db, "users", currentUser.uid, ...parts);
     }
 
-    // Payloads (a notebook JSON, or a base64 attachment) are split into
-    // chunk documents so no single Firestore document approaches 1 MiB.
-    // Only chunks whose hash changed are rewritten.
+    // Normal payloads fit in one atomic Firestore batch (450 chunk writes or
+    // deletes plus the manifest). Very large payloads use immutable generation
+    // paths; the manifest switches only after every generation chunk exists.
     async function uploadPayload(metaRef, metadata, payload, previous) {
       const chunks = splitChunks(payload);
       const chunkHashes = [];
       for (const chunk of chunks) chunkHashes.push(await hashString(chunk));
       const payloadHash = await hashString(payload);
-      let batch = writeBatch(db);
-      let ops = 0;
-      const commitIfFull = async () => {
-        if (ops >= 400) { await batch.commit(); batch = writeBatch(db); ops = 0; }
-      };
-      for (let i = 0; i < chunks.length; i++) {
-        if (previous && previous.chunkHashes && previous.chunkHashes[i] === chunkHashes[i]) continue;
-        batch.set(doc(metaRef, "chunks", String(i).padStart(6, "0")),
-          { index: i, hash: chunkHashes[i], data: chunks[i] });
-        ops++;
-        await commitIfFull();
+      const oldCount = previous && previous.chunkCount || 0;
+      if (Math.max(chunks.length, oldCount) + 1 <= 450 &&
+          (!previous || previous.chunkStorage !== "generation-v1")) {
+        const batch = writeBatch(db);
+        for (let i = 0; i < chunks.length; i++)
+          batch.set(doc(metaRef, "chunks", String(i).padStart(6, "0")),
+            { index: i, hash: chunkHashes[i], data: chunks[i] });
+        for (let i = chunks.length; i < oldCount; i++)
+          batch.delete(doc(metaRef, "chunks", String(i).padStart(6, "0")));
+        batch.set(metaRef, {
+          ...metadata, schema: 2, chunkStorage: "index-v2", payloadHash,
+          payloadLength: payload.length, chunkCount: chunks.length, chunkHashes
+        });
+        await batch.commit();
+        return { hash: payloadHash, chunkCount: chunks.length, chunkHashes,
+          chunkStorage: "index-v2", schema: 2 };
       }
-      const previousCount = previous && previous.chunkCount || 0;
-      for (let i = chunks.length; i < previousCount; i++) {
-        batch.delete(doc(metaRef, "chunks", String(i).padStart(6, "0")));
-        ops++;
-        await commitIfFull();
+
+      // A single Firestore batch is limited to 500 writes. Stage a fresh,
+      // immutable generation in bounded batches, then atomically publish its
+      // small manifest. Leave old large generations in place so another
+      // device already reading them cannot lose its source mid-download.
+      const generation = (crypto.randomUUID?.() ||
+        Date.now().toString(36) + Math.random().toString(36).slice(2)).replace(/[^a-z0-9_-]/gi, "");
+      for (let start = 0; start < chunks.length; start += 400) {
+        const batch = writeBatch(db);
+        for (let i = start; i < Math.min(chunks.length, start + 400); i++)
+          batch.set(doc(metaRef, "chunks", generation + "_" + String(i).padStart(6, "0")),
+            { generation, index: i, hash: chunkHashes[i], data: chunks[i] });
+        await batch.commit();
       }
-      batch.set(metaRef, {
-        ...metadata, schema: 1, payloadHash, payloadLength: payload.length,
+      await setDoc(metaRef, {
+        ...metadata, schema: 2, chunkStorage: "generation-v1", generation,
+        payloadHash, payloadLength: payload.length,
         chunkCount: chunks.length, chunkHashes
       });
-      await batch.commit();
-      return { hash: payloadHash, chunkCount: chunks.length, chunkHashes };
+      return { hash: payloadHash, chunkCount: chunks.length, chunkHashes,
+        chunkStorage: "generation-v1", generation, schema: 2 };
     }
-    async function downloadPayload(metaRef, metadata) {
+    async function downloadPayload(metaRef, metadata, retry = 0) {
       if (typeof metadata.payloadJson === "string") return metadata.payloadJson;
-      const snap = await getDocs(collection(metaRef, "chunks"));
-      const parts = snap.docs.map(d => d.data())
-        .sort((a, b) => (a.index || 0) - (b.index || 0));
-      const payload = parts.map(p => p.data || "").join("");
-      if (Number.isFinite(metadata.payloadLength) && payload.length !== metadata.payloadLength)
-        throw new Error("Cloud copy is incomplete");
+      const chunksRef = collection(metaRef, "chunks");
+      const snap = metadata.chunkStorage === "generation-v1"
+        ? await getDocs(query(chunksRef, where("generation", "==", metadata.generation)))
+        : await getDocs(chunksRef);
+      let payload = "";
+      if (metadata.chunkStorage === "index-v2" || metadata.chunkStorage === "generation-v1") {
+        const byId = new Map(snap.docs.map(d => [d.id, d.data()]));
+        const hashes = Array.isArray(metadata.chunkHashes) ? metadata.chunkHashes : [];
+        if (!hashes.length || hashes.length !== metadata.chunkCount)
+          throw new Error("Cloud manifest is invalid");
+        const parts = [];
+        for (let i = 0; i < hashes.length; i++) {
+          const id = metadata.chunkStorage === "generation-v1"
+            ? metadata.generation + "_" + String(i).padStart(6, "0")
+            : String(i).padStart(6, "0");
+          const part = byId.get(id);
+          if (!part || part.index !== i || typeof part.data !== "string" ||
+              part.hash !== hashes[i] || await hashString(part.data) !== hashes[i]) {
+            const latest = await getDoc(metaRef);
+            if (retry < 2 && latest.exists() &&
+                latest.data().payloadHash !== metadata.payloadHash)
+              return downloadPayload(metaRef, latest.data(), retry + 1);
+            throw new Error("Cloud copy is incomplete or damaged");
+          }
+          parts.push(part.data);
+        }
+        payload = parts.join("");
+      } else {
+        // Read older index-based chunk documents during the format migration.
+        const parts = snap.docs.map(d => d.data()).filter(p => Number.isInteger(p.index))
+          .sort((a, b) => a.index - b.index);
+        if (parts.length !== metadata.chunkCount ||
+            parts.some((part, index) => part.index !== index)) {
+          const latest = await getDoc(metaRef);
+          if (retry < 2 && latest.exists() &&
+              latest.data().payloadHash !== metadata.payloadHash)
+            return downloadPayload(metaRef, latest.data(), retry + 1);
+          throw new Error("Cloud copy is incomplete");
+        }
+        let damaged = false;
+        for (let i = 0; i < parts.length; i++)
+          if (metadata.chunkHashes?.[i] && await hashString(parts[i].data || "") !== metadata.chunkHashes[i]) {
+            damaged = true; break;
+          }
+        if (damaged) {
+          const latest = await getDoc(metaRef);
+          if (retry < 2 && latest.exists() &&
+              latest.data().payloadHash !== metadata.payloadHash)
+            return downloadPayload(metaRef, latest.data(), retry + 1);
+          throw new Error("Cloud copy is damaged");
+        }
+        payload = parts.map(p => p.data || "").join("");
+      }
+      if ((Number.isFinite(metadata.payloadLength) && payload.length !== metadata.payloadLength) ||
+          (metadata.payloadHash && await hashString(payload) !== metadata.payloadHash)) {
+        const latest = await getDoc(metaRef);
+        if (retry < 2 && latest.exists() &&
+            latest.data().payloadHash !== metadata.payloadHash)
+          return downloadPayload(metaRef, latest.data(), retry + 1);
+        throw new Error("Cloud copy failed its integrity check");
+      }
       return payload;
     }
     async function deletePayload(metaRef, known) {
-      let batch = writeBatch(db);
-      let ops = 0;
-      const count = known && known.chunkCount || 0;
-      for (let i = 0; i < count; i++) {
-        batch.delete(doc(metaRef, "chunks", String(i).padStart(6, "0")));
+      const stored = await getDocs(collection(metaRef, "chunks"));
+      let batch = writeBatch(db), ops = 0;
+      for (const chunkDoc of stored.docs) {
+        batch.delete(chunkDoc.ref);
         if (++ops >= 400) { await batch.commit(); batch = writeBatch(db); ops = 0; }
       }
-      batch.delete(metaRef);
-      await batch.commit();
+      if (ops) await batch.commit();
+      await deleteDoc(metaRef);
     }
 
     function isBlankStarter(note) {
@@ -7222,7 +7378,8 @@
       knownTombstones = new Map(tombstoneSnap.docs.map(d => [d.id, d.data().deletedAt || 0]));
       knownAttachments = new Map(attachmentSnap.docs.map(d => [d.id, {
         hash: d.data().payloadHash || "", chunkCount: d.data().chunkCount || 0,
-        chunkHashes: d.data().chunkHashes || []
+        chunkHashes: d.data().chunkHashes || [], chunkStorage: d.data().chunkStorage || "",
+        generation: d.data().generation || ""
       }]));
       const cloudFolders = folderSnap.exists() ? (folderSnap.data().folders || []) : [];
       knownFoldersHash = folderSnap.exists() ? (folderSnap.data().hash || "") : "";
@@ -7241,6 +7398,8 @@
         nextKnownCloud.set(docSnap.id, {
           hash: meta.payloadHash || await hashString(payload),
           chunkCount: meta.chunkCount || 0, chunkHashes: meta.chunkHashes || [],
+          chunkStorage: meta.chunkStorage || "", generation: meta.generation || "",
+          order: Number.isFinite(meta.order) ? meta.order : 0,
           updatedAt: meta.updatedAt || note.updatedAt || 0
         });
       }
@@ -7250,34 +7409,42 @@
       if (!local) return;
       const merged = mergeLibraries(local.notes, cloudNotes, knownTombstones,
         local.folders, cloudFolders);
+      const cloudOrder = new Map([...nextKnownCloud.entries()].map(([id, meta]) => [id, meta.order]));
+      const localOrder = new Map((local.notes || []).map((note, index) => [note.id, index]));
+      merged.notes.sort((a, b) => {
+        const ao=cloudOrder.get(a.id),bo=cloudOrder.get(b.id);
+        if(Number.isFinite(ao)&&Number.isFinite(bo))return ao-bo;
+        if(Number.isFinite(ao))return -1;
+        if(Number.isFinite(bo))return 1;
+        return (localOrder.get(a.id)??0)-(localOrder.get(b.id)??0);
+      });
       if (!merged.notes.length) {
         // Everything was deleted elsewhere; keep the local library rather
         // than leaving the app with no notebook at all.
         merged.notes = local.notes;
         merged.folders = local.folders;
       }
+      // Heal missing local media even when the notebook JSON itself did not
+      // change. Never install a remote notebook that points at absent blobs.
+      const assets = new Map();
+      const needed = new Set();
+      for (const note of merged.notes)
+        for (const id of note.attachmentIds || []) needed.add(id);
+      for (const id of needed) {
+        const existing = await bridge.readAttachment(id).catch(() => null);
+        const metaSnap = attachmentSnap.docs.find(d => d.id === id);
+        if (existing && metaSnap) {
+          const localHash = await hashString(await blobToBase64(existing));
+          if (localHash === (metaSnap.data().payloadHash || "")) continue;
+        } else if (existing) continue;
+        if (!metaSnap) throw new Error("Cloud attachment is missing: " + id);
+        const payload = await downloadPayload(metaSnap.ref, metaSnap.data());
+        assets.set(id, base64ToBlob(payload, metaSnap.data().mime));
+      }
       const changed = JSON.stringify(merged.notes) !== JSON.stringify(local.notes) ||
-        JSON.stringify(merged.folders) !== JSON.stringify(local.folders);
+        JSON.stringify(merged.folders) !== JSON.stringify(local.folders) || assets.size > 0;
 
       if (changed) {
-        // Download any attachment blobs this device is missing first, so
-        // restored notebooks render complete.
-        const assets = new Map();
-        const needed = new Set();
-        for (const note of merged.notes)
-          for (const id of note.attachmentIds || []) needed.add(id);
-        for (const id of needed) {
-          const existing = await bridge.readAttachment(id).catch(() => null);
-          if (existing) continue;
-          const metaSnap = attachmentSnap.docs.find(d => d.id === id);
-          if (!metaSnap) continue;
-          try {
-            const payload = await downloadPayload(metaSnap.ref, metaSnap.data());
-            assets.set(id, base64ToBlob(payload, metaSnap.data().mime));
-          } catch (error) {
-            console.warn("BetterNotes: attachment restore failed", id, error);
-          }
-        }
         const activeStillThere = merged.notes.some(n => n.id === local.activeNoteId);
         await bridge.applyRemoteLibrary({
           notes: merged.notes, folders: merged.folders,
@@ -7294,6 +7461,28 @@
       if (bridge.isBusy()) { scheduleUpload(); return; }
       const local = bridge.getSnapshot();
       if (!local) return;
+
+      // Publish media first. The notebook manifest must never become visible
+      // on another device before the blobs it references are available.
+      const attachmentIds = new Set();
+      for (const note of local.notes)
+        for (const id of note.attachmentIds || []) attachmentIds.add(id);
+      for (const id of attachmentIds) {
+        const blob = await bridge.readAttachment(id).catch(() => null);
+        const known = knownAttachments.get(id);
+        if (!blob) {
+          if (!known) throw new Error("Local attachment is missing: " + id);
+          continue;
+        }
+        const payload = await blobToBase64(blob);
+        const hash = await hashString(payload);
+        if (known && known.hash === hash) continue;
+        const result = await uploadPayload(userRef("attachments", id), {
+          id, mime: blob.type || "application/octet-stream",
+          size: blob.size, updatedAt: Date.now()
+        }, payload, known);
+        knownAttachments.set(id, result);
+      }
 
       const foldersHash = await hashString(JSON.stringify(local.folders || []));
       if (foldersHash !== knownFoldersHash) {
@@ -7314,13 +7503,20 @@
         const payload = JSON.stringify(note);
         const hash = await hashString(payload);
         const known = knownCloud.get(note.id);
-        if (known && known.hash === hash) continue;
+        if (known && known.hash === hash) {
+          if (known.order !== index) {
+            await setDoc(userRef("notebooks", note.id), { order: index }, { merge: true });
+            known.order = index;
+          }
+          continue;
+        }
         const result = await uploadPayload(userRef("notebooks", note.id), {
           id: note.id, title: note.title || "Untitled Note",
           updatedAt: note.updatedAt || Date.now(), order: index,
           attachmentIds: note.attachmentIds || [], deleted: false
         }, payload, known);
-        knownCloud.set(note.id, { ...result, updatedAt: note.updatedAt || Date.now() });
+        knownCloud.set(note.id, { ...result, order: index,
+          updatedAt: note.updatedAt || Date.now() });
       }
 
       // Notebooks that were in the cloud but are gone locally were deleted
@@ -7343,53 +7539,50 @@
         knownTombstones.set(id, deletedAt);
       }
 
-      // Attachments (images / PDF backgrounds / audio) sync as chunked
-      // base64 payloads alongside the notebooks that reference them.
-      const attachmentIds = new Set();
-      for (const note of local.notes)
-        for (const id of note.attachmentIds || []) attachmentIds.add(id);
-      for (const id of attachmentIds) {
-        if (knownAttachments.has(id)) continue;
-        const blob = await bridge.readAttachment(id).catch(() => null);
-        if (!blob) continue;
-        const payload = await blobToBase64(blob);
-        const result = await uploadPayload(userRef("attachments", id), {
-          id, mime: blob.type || "application/octet-stream",
-          size: blob.size, updatedAt: Date.now()
-        }, payload, null);
-        knownAttachments.set(id, result);
-      }
     }
 
     async function runSync(kind) {
       if (!currentUser) return;
-      if (syncRunning) { syncQueued = true; return; }
+      if (syncRunning) {
+        syncQueued = true;
+        if (kind === "pull") queuedSyncKind = "pull";
+        return activeSyncPromise || Promise.resolve();
+      }
       syncRunning = true;
       refreshBadge();
-      try {
-        if (kind === "pull" || !initialSyncDone) {
-          await pullAndMerge();
-          initialSyncDone = true;
+      const task = (async () => {
+        try {
+          if (kind === "pull" || !initialSyncDone) {
+            await pullAndMerge();
+            initialSyncDone = true;
+          }
+          await uploadLocal();
+          if (navigator.onLine) setBadge("synced");
+        } catch (error) {
+          console.warn("BetterNotes cloud sync failed", error);
+          if (!navigator.onLine) setBadge("offline");
+          else {
+            setBadge("error", "Cloud sync failed: " + (error && error.code || error && error.message || "unknown error"));
+            const code = error && error.code || "";
+            if (code === "permission-denied")
+              errorToast("Cloud sync blocked — check the Firestore security rules");
+            else if (code === "not-found" || code === "unavailable")
+              errorToast("Cloud sync unavailable — check Firestore is created in Firebase");
+            else errorToast("Cloud sync failed — your notes are safe on this device");
+          }
+        } finally {
+          syncRunning = false;
+          refreshBadge();
+          if (syncQueued) {
+            const nextKind = queuedSyncKind;
+            syncQueued = false; queuedSyncKind = "upload";
+            await runSync(nextKind);
+          }
         }
-        await uploadLocal();
-        if (navigator.onLine) setBadge("synced");
-      } catch (error) {
-        console.warn("BetterNotes cloud sync failed", error);
-        if (!navigator.onLine) setBadge("offline");
-        else {
-          setBadge("error", "Cloud sync failed: " + (error && error.code || error && error.message || "unknown error"));
-          const code = error && error.code || "";
-          if (code === "permission-denied")
-            errorToast("Cloud sync blocked — check the Firestore security rules");
-          else if (code === "not-found" || code === "unavailable")
-            errorToast("Cloud sync unavailable — check Firestore is created in Firebase");
-          else errorToast("Cloud sync failed — your notes are safe on this device");
-        }
-      } finally {
-        syncRunning = false;
-        refreshBadge();
-        if (syncQueued) { syncQueued = false; runSync("upload"); }
-      }
+      })();
+      activeSyncPromise = task;
+      try { await task; }
+      finally { if (activeSyncPromise === task) activeSyncPromise = null; }
     }
     function scheduleUpload() {
       if (!currentUser) return;
@@ -7419,6 +7612,7 @@
       };
       watch(userCollection("notebooks"), true);
       watch(userCollection("tombstones"), true);
+      watch(userCollection("attachments"), true);
       watch(userRef("library", "state"), false);
     }
     function stopListeners() {
@@ -7452,9 +7646,11 @@
     if (els.signOut) els.signOut.addEventListener("click", async () => {
       els.signOut.disabled = true;
       try {
+        const bridge = await waitForBridge(5000);
+        if (!bridge || !bridge.flushLocalSave || !(await bridge.flushLocalSave()))
+          throw new Error("Local save did not finish");
         clearTimeout(uploadTimer); uploadTimer = 0;
-        await Promise.race([runSync("upload"),
-          new Promise(resolve => setTimeout(resolve, 4000))]);
+        await runSync("upload");
         stopListeners();
         setScope("");
         await signOut(auth);
@@ -7479,7 +7675,13 @@
     onAuthStateChanged(auth, async user => {
       const scope = currentScope();
       if (user && user.uid !== scope) {
-        if (!scope) await migrateGuestLibraryTo(user.uid);
+        if (!scope && !(await migrateGuestLibraryTo(user.uid))) {
+          currentUser = null;
+          renderAuthUI();
+          toast("Sign-in paused because the local library could not be copied safely. Your guest notes are still on this device; try again after storage is available.");
+          await signOut(auth).catch(() => {});
+          return;
+        }
         setScope(user.uid);
         location.reload();
         return;
