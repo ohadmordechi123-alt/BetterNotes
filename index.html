@@ -30,6 +30,19 @@
     #bn-boot-retry { appearance: none; -webkit-appearance: none; border: 0;
       border-radius: 12px; padding: 12px 18px; background: #007aff; color: white;
       font: inherit; font-weight: 600; cursor: pointer; }
+
+    /* Cloud sync (Firebase) */
+    .cloud-sync{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+    .cloud-sync-badge{padding:5px 10px;border:1px solid #d6e7da;border-radius:999px;background:rgba(249,252,250,.9);color:#497657;font:650 11px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap}
+    .cloud-sync-badge[data-state=syncing]{border-color:#d9e4f7;color:#5978aa}
+    .cloud-sync-badge[data-state=offline],.cloud-sync-badge[data-state=signedout]{border-color:#e2e2e6;color:#636366}
+    .cloud-sync-badge[data-state=error]{border-color:#ffc2bf;background:#fff0ee;color:#a31a1c}
+    .cloud-user{display:flex;align-items:center;gap:8px;min-width:0}
+    .cloud-avatar{width:30px;height:30px;border-radius:50%;object-fit:cover;flex:none}
+    .cloud-user-name{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#364253;font:650 13px -apple-system,BlinkMacSystemFont,sans-serif}
+    body[data-theme=dark] .cloud-user-name{color:#e5e8ef}
+    body[data-theme=dark] .cloud-sync-badge{background:#242830df;color:#a9d0ae;border-color:#414650}
+    body[data-theme=dark] .cloud-sync-badge[data-state=offline],body[data-theme=dark] .cloud-sync-badge[data-state=signedout]{color:#aeaeb2}
   </style>
   <script>
     (function () {
@@ -1510,6 +1523,15 @@
           </div>
         </div>
         <div class="notebook-library-header-actions">
+          <div id="cloud-sync" class="cloud-sync">
+            <span id="cloud-sync-badge" class="cloud-sync-badge" data-state="signedout" role="status" aria-live="polite">Local only</span>
+            <button id="cloud-sign-in" class="notes-panel-btn" type="button">Sign in with Google</button>
+            <span id="cloud-user" class="cloud-user" hidden>
+              <img id="cloud-avatar" class="cloud-avatar" alt="" hidden>
+              <span id="cloud-user-name" class="cloud-user-name"></span>
+              <button id="cloud-sign-out" class="notes-panel-btn" type="button">Sign out</button>
+            </span>
+          </div>
           <span id="notes-count" class="library-count">0 notebooks</span>
           <button id="btn-close-notes" class="library-back-button" type="button" aria-label="Back to notebook">Back to notebook</button>
         </div>
@@ -1774,10 +1796,11 @@
   <svg id="selection-layer" aria-hidden="true"></svg>
 
   <script>
-    // BetterNotes Local Edition · one self-contained HTML file.
-    // All changes are saved on this device via IndexedDB, with a localStorage
-    // recovery mirror. Export a JSON backup regularly to Files / iCloud Drive:
-    // deleting a Home Screen app or clearing website data can erase local notes.
+    // BetterNotes · one self-contained HTML file.
+    // Changes are saved instantly on this device via IndexedDB, with a
+    // localStorage recovery mirror, then synced silently to Cloud Firestore
+    // when signed in (see the Firebase module at the end of this file).
+    // Export a JSON backup regularly to Files / iCloud Drive as well.
     (() => {
       'use strict';
 
@@ -3526,12 +3549,14 @@
             throw Error('Published library verification failed');
           if(serial===persistSerial) {
             markDurable(verified);safeDelete(STORAGE_KEY);saveWarning.hidden=true;
+            try{window.__bnNotifyLocalSave&&window.__bnNotifyLocalSave();}catch(_){}
           }
         } catch(err) {
           if(assets?.size)throw err;
           if(serial!==persistSerial)throw err;
           if(!localMirror(staged))throw err;
           saveWarning.hidden=true;
+          try{window.__bnNotifyLocalSave&&window.__bnNotifyLocalSave();}catch(_){}
         }
         return staged;
       }
@@ -6741,6 +6766,59 @@
         note.updatedAt = Math.max(Date.now(), (note.updatedAt || 0) + 1);
       }
 
+      // Bridge for the Firebase cloud-sync module (end of file). The module
+      // reads snapshots after local saves and applies merged cloud libraries
+      // through the app's own verified replaceLibrary path.
+      window.BetterNotesBridge = {
+        isReady: () => ready,
+        getScope: () => workspaceScope,
+        isBusy: () => !ready || exclusive || storageBlocked || !!action || !!gesture || needsSave,
+        showToast: message => showToast(message),
+        getSnapshot: () => {
+          if (!ready) return null;
+          syncCurrentNote();
+          return {notes: notesLibrary, folders: notebookFolders, trash: recentlyDeleted,
+            activeNoteId, revision};
+        },
+        readAttachment: id => readMedia(id),
+        applyRemoteLibrary: async ({notes, folders, activeNoteId: nextActiveId, assets}) => {
+          if (!ready || exclusive || storageBlocked) throw Error('App is busy');
+          if (!Array.isArray(notes) || !notes.length) throw Error('Refusing an empty cloud library');
+          const nextFolders = (Array.isArray(folders) ? folders : [])
+            .filter(f => f && typeof f.id === 'string' && typeof f.name === 'string')
+            .map(f => ({id: f.id, name: f.name.slice(0, 60)}));
+          const ids = new Set();
+          const normalized = notes.map((item, index) => {
+            if (!item || typeof item !== 'object' || typeof item.id !== 'string' || ids.has(item.id))
+              throw Error('Unreadable cloud notebook');
+            ids.add(item.id);
+            const locked = item.locked && typeof item.locked.ciphertext === 'string' ? item.locked : null;
+            return {id: item.id,
+              title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 80) : 'Untitled Note',
+              starter: !!item.starter,
+              coverColor: notebookCoverFor(item.coverColor, index).color,
+              updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
+              pinned: !!item.pinned,
+              folderId: nextFolders.some(folder => folder.id === item.folderId) ? item.folderId : '',
+              parentId: typeof item.parentId === 'string' ? item.parentId : null,
+              searchText: typeof item.searchText === 'string' ? item.searchText : '',
+              attachmentIds: Array.isArray(item.attachmentIds) ? item.attachmentIds.filter(x => typeof x === 'string') : [],
+              locked, doc: locked ? null : normalizeDocument(item.doc)};
+          });
+          for (const note of normalized)
+            if (note.parentId && !ids.has(note.parentId)) note.parentId = null;
+          syncCurrentNote();
+          const current = currentNoteRecord();
+          const selected = normalized.find(note => note.id === nextActiveId) || normalized[0];
+          const activeChanged = !current || current.id !== selected.id ||
+            JSON.stringify(current) !== JSON.stringify(selected);
+          await replaceLibrary(normalized, selected, nextFolders,
+            assets && assets.size ? assets : null, recentlyDeleted, !activeChanged);
+          if (assets && assets.size) clearImageCache();
+          renderNotesList();
+        }
+      };
+
       async function init() {
         // Never leave the whole document inert when Safari's storage is delayed.
         // A failed read enters memory-only recovery without changing saved notes.
@@ -6760,6 +6838,7 @@
           try{navigator.storage?.persist?.().catch(()=>{});}catch(_){}
           if(storageBlocked)setSaveStatus('error');else if(needsSave)saveNow(true);else setSaveStatus('saved');
           window.__bnBoot?.finish();
+          window.dispatchEvent(new Event('betternotes:ready'));
         } catch(error) {
           document.body.inert=false;
           window.__bnBoot?.fail(error);
@@ -6771,6 +6850,657 @@
       else init();
 
     })();
+  </script>
+  <!-- ======================================================================
+       BetterNotes cloud sync (Firebase Authentication + Cloud Firestore)
+       Local IndexedDB remains the instant offline cache. This module only
+       observes completed local saves, debounces uploads by 2 seconds, and
+       merges cloud notebooks back in by updatedAt. Drawing never waits on it.
+       ====================================================================== -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
+    import {
+      getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect,
+      getRedirectResult, onAuthStateChanged, signOut
+    } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+    import {
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+      persistentSingleTabManager, memoryLocalCache,
+      collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch, onSnapshot
+    } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+    // ======================================================================
+    // FIREBASE CONFIG — paste your own project's config here.
+    // This is a public project identifier, not a secret. Your notes are
+    // protected by Firestore Security Rules (users can only access
+    // users/{their-own-uid}/...), not by hiding this block.
+    // ======================================================================
+    const firebaseConfig = {
+      apiKey: "AIzaSyAZDJMGZK-FqA1WM7wv4hV1fwgp2S0uffs",
+      authDomain: "betternotes-d8521.firebaseapp.com",
+      projectId: "betternotes-d8521",
+      storageBucket: "betternotes-d8521.firebasestorage.app",
+      messagingSenderId: "319522851503",
+      appId: "1:319522851503:web:52e7e5fea3798262fde25a",
+      measurementId: "G-V4D1SQT7M2"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    let db;
+    try {
+      db = initializeFirestore(app, {
+        localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+      });
+    } catch (_) {
+      try {
+        db = initializeFirestore(app, {
+          localCache: persistentLocalCache({ tabManager: persistentSingleTabManager() })
+        });
+      } catch (_) {
+        db = initializeFirestore(app, { localCache: memoryLocalCache() });
+      }
+    }
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+
+    const SCOPE_KEY = "betternotes_cloud_scope_v1";
+    const CHUNK_SIZE = 180000; // chars per Firestore chunk doc (well under 1 MiB)
+    const UPLOAD_DEBOUNCE_MS = 2000;
+
+    const els = {
+      root: document.getElementById("cloud-sync"),
+      badge: document.getElementById("cloud-sync-badge"),
+      signIn: document.getElementById("cloud-sign-in"),
+      user: document.getElementById("cloud-user"),
+      avatar: document.getElementById("cloud-avatar"),
+      name: document.getElementById("cloud-user-name"),
+      signOut: document.getElementById("cloud-sign-out")
+    };
+
+    let currentUser = null;
+    let initialSyncDone = false;
+    let syncRunning = false;
+    let syncQueued = false;
+    let uploadTimer = 0;
+    let pullTimer = 0;
+    let unsubscribers = [];
+    let knownCloud = new Map();       // notebookId -> {hash, chunkCount, chunkHashes, updatedAt}
+    let knownAttachments = new Map(); // attachmentId -> {hash, chunkCount, chunkHashes}
+    let knownTombstones = new Map();  // notebookId -> deletedAt
+    let knownFoldersHash = "";
+    let lastErrorToastAt = 0;
+
+    // ------------------------------------------------------------------ UI
+    function setBadge(state, title) {
+      if (!els.badge) return;
+      const labels = {
+        signedout: "Local only", syncing: "Syncing…", synced: "Synced",
+        offline: "Offline", error: "Sync error"
+      };
+      els.badge.dataset.state = state;
+      els.badge.textContent = labels[state] || state;
+      els.badge.title = title || labels[state] || "";
+    }
+    function refreshBadge() {
+      if (!currentUser) { setBadge("signedout", "Sign in to sync notebooks across devices"); return; }
+      if (!navigator.onLine) { setBadge("offline", "Offline — changes are saved on this device and will sync when you reconnect"); return; }
+      if (syncRunning || uploadTimer) { setBadge("syncing"); return; }
+      if (initialSyncDone) setBadge("synced");
+    }
+    function renderAuthUI() {
+      const signedIn = !!currentUser;
+      if (els.signIn) els.signIn.hidden = signedIn;
+      if (els.user) els.user.hidden = !signedIn;
+      if (signedIn) {
+        const label = currentUser.displayName || currentUser.email || "Signed in";
+        if (els.name) { els.name.textContent = label; els.name.title = currentUser.email || label; }
+        if (els.avatar) {
+          if (currentUser.photoURL) { els.avatar.src = currentUser.photoURL; els.avatar.hidden = false; }
+          else els.avatar.hidden = true;
+        }
+      }
+      refreshBadge();
+    }
+    function toast(message) {
+      const bridge = window.BetterNotesBridge;
+      if (bridge && typeof bridge.showToast === "function") bridge.showToast(message);
+    }
+    function errorToast(message) {
+      const now = Date.now();
+      if (now - lastErrorToastAt < 30000) return;
+      lastErrorToastAt = now;
+      toast(message);
+    }
+    function describeAuthError(error) {
+      const code = error && error.code || "";
+      if (code === "auth/unauthorized-domain")
+        return "Sign-in blocked: add this site's domain in Firebase Authentication → Settings → Authorized domains";
+      if (code === "auth/operation-not-allowed")
+        return "Sign-in blocked: enable Google in Firebase Authentication → Sign-in method";
+      if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request")
+        return "";
+      return "Google sign-in failed" + (code ? " (" + code + ")" : "");
+    }
+
+    // ------------------------------------------------- local scope handling
+    // The app namespaces its local library by scope: "" = guest,
+    // "<uid>" = that signed-in user. Switching accounts reloads the app so
+    // one user's local notebooks can never leak into another's account.
+    function currentScope() {
+      try { return localStorage.getItem(SCOPE_KEY) || ""; } catch (_) { return ""; }
+    }
+    function setScope(scope) {
+      try {
+        if (scope) localStorage.setItem(SCOPE_KEY, scope);
+        else localStorage.removeItem(SCOPE_KEY);
+      } catch (_) {}
+    }
+    function openLocalDb() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open("betternotes-attachments-v1", 1);
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains("files"))
+            request.result.createObjectStore("files");
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error("IndexedDB unavailable"));
+      });
+    }
+    function idbRequest(dbHandle, mode, run) {
+      return new Promise((resolve, reject) => {
+        const tx = dbHandle.transaction("files", mode);
+        const request = run(tx.objectStore("files"));
+        tx.oncomplete = () => resolve(request ? request.result : undefined);
+        tx.onerror = tx.onabort = () => reject(tx.error || new Error("IndexedDB failed"));
+      });
+    }
+    // First sign-in on a device that already has guest notebooks: copy the
+    // guest library (and its attachment blobs) into the user's namespace so
+    // those notebooks become theirs and upload. Never copies between users.
+    async function migrateGuestLibraryTo(uid) {
+      const suffix = ":" + uid;
+      try {
+        const dbHandle = await openLocalDb();
+        const scoped = await idbRequest(dbHandle, "readonly",
+          store => store.get(":betternotes:library:3" + suffix));
+        const guest = await idbRequest(dbHandle, "readonly",
+          store => store.get(":betternotes:library:3"));
+        const guestMirror = (() => {
+          try { return localStorage.getItem("betternotes_notes_library_v1"); } catch (_) { return null; }
+        })();
+        if (!scoped && (guest || guestMirror)) {
+          const keys = await idbRequest(dbHandle, "readonly", store => store.getAllKeys());
+          await idbRequest(dbHandle, "readwrite", store => {
+            for (const key of keys || []) {
+              if (typeof key !== "string") continue;
+              const isLibrary = key === ":betternotes:library:3" ||
+                key === ":betternotes:library:staging" || key === "backup_latest";
+              const isGuestMedia = !key.startsWith(":") && key !== "backup_latest";
+              if (!isLibrary && !isGuestMedia) continue;
+              const getReq = store.get(key);
+              getReq.onsuccess = () => {
+                if (getReq.result === undefined) return;
+                const target = isLibrary
+                  ? (key === "backup_latest" ? "backup_latest" + suffix : key + suffix)
+                  : ":betternotes:media:" + uid + ":" + key;
+                store.put(getReq.result, target);
+              };
+            }
+            return null;
+          });
+          try {
+            if (guestMirror && !localStorage.getItem("betternotes_notes_library_v1" + suffix))
+              localStorage.setItem("betternotes_notes_library_v1" + suffix, guestMirror);
+          } catch (_) {}
+        }
+        dbHandle.close();
+      } catch (error) {
+        console.warn("BetterNotes: guest library migration skipped", error);
+      }
+    }
+
+    // ------------------------------------------------------------ utilities
+    async function hashString(text) {
+      try {
+        if (crypto && crypto.subtle) {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+          return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+        }
+      } catch (_) {}
+      let h1 = 0x811c9dc5, h2 = 0x01000193;
+      for (let i = 0; i < text.length; i++) {
+        h1 = Math.imul(h1 ^ text.charCodeAt(i), 0x01000193);
+        h2 = Math.imul(h2 + text.charCodeAt(i), 31);
+      }
+      return "fnv" + (h1 >>> 0).toString(16) + "-" + (h2 >>> 0).toString(16) + "-" + text.length;
+    }
+    function splitChunks(text) {
+      const chunks = [];
+      for (let i = 0; i < text.length; i += CHUNK_SIZE) chunks.push(text.slice(i, i + CHUNK_SIZE));
+      return chunks.length ? chunks : [""];
+    }
+    function waitForBridge(timeoutMs = 15000) {
+      return new Promise(resolve => {
+        const started = Date.now();
+        const check = () => {
+          const bridge = window.BetterNotesBridge;
+          if (bridge && bridge.isReady()) { resolve(bridge); return; }
+          if (Date.now() - started > timeoutMs) { resolve(bridge || null); return; }
+          setTimeout(check, 100);
+        };
+        check();
+      });
+    }
+    function userRef(...parts) {
+      return doc(db, "users", currentUser.uid, ...parts);
+    }
+    function userCollection(...parts) {
+      return collection(db, "users", currentUser.uid, ...parts);
+    }
+
+    // Payloads (a notebook JSON, or a base64 attachment) are split into
+    // chunk documents so no single Firestore document approaches 1 MiB.
+    // Only chunks whose hash changed are rewritten.
+    async function uploadPayload(metaRef, metadata, payload, previous) {
+      const chunks = splitChunks(payload);
+      const chunkHashes = [];
+      for (const chunk of chunks) chunkHashes.push(await hashString(chunk));
+      const payloadHash = await hashString(payload);
+      let batch = writeBatch(db);
+      let ops = 0;
+      const commitIfFull = async () => {
+        if (ops >= 400) { await batch.commit(); batch = writeBatch(db); ops = 0; }
+      };
+      for (let i = 0; i < chunks.length; i++) {
+        if (previous && previous.chunkHashes && previous.chunkHashes[i] === chunkHashes[i]) continue;
+        batch.set(doc(metaRef, "chunks", String(i).padStart(6, "0")),
+          { index: i, hash: chunkHashes[i], data: chunks[i] });
+        ops++;
+        await commitIfFull();
+      }
+      const previousCount = previous && previous.chunkCount || 0;
+      for (let i = chunks.length; i < previousCount; i++) {
+        batch.delete(doc(metaRef, "chunks", String(i).padStart(6, "0")));
+        ops++;
+        await commitIfFull();
+      }
+      batch.set(metaRef, {
+        ...metadata, schema: 1, payloadHash, payloadLength: payload.length,
+        chunkCount: chunks.length, chunkHashes
+      });
+      await batch.commit();
+      return { hash: payloadHash, chunkCount: chunks.length, chunkHashes };
+    }
+    async function downloadPayload(metaRef, metadata) {
+      if (typeof metadata.payloadJson === "string") return metadata.payloadJson;
+      const snap = await getDocs(collection(metaRef, "chunks"));
+      const parts = snap.docs.map(d => d.data())
+        .sort((a, b) => (a.index || 0) - (b.index || 0));
+      const payload = parts.map(p => p.data || "").join("");
+      if (Number.isFinite(metadata.payloadLength) && payload.length !== metadata.payloadLength)
+        throw new Error("Cloud copy is incomplete");
+      return payload;
+    }
+    async function deletePayload(metaRef, known) {
+      let batch = writeBatch(db);
+      let ops = 0;
+      const count = known && known.chunkCount || 0;
+      for (let i = 0; i < count; i++) {
+        batch.delete(doc(metaRef, "chunks", String(i).padStart(6, "0")));
+        if (++ops >= 400) { await batch.commit(); batch = writeBatch(db); ops = 0; }
+      }
+      batch.delete(metaRef);
+      await batch.commit();
+    }
+
+    function isBlankStarter(note) {
+      if (!note || !note.starter || note.locked) return false;
+      const pages = note.doc && note.doc.pages || [];
+      return pages.every(page => !(page.strokes || []).length && !page.pdfBackground);
+    }
+    // Pure merge: newer updatedAt wins per notebook; tombstones delete;
+    // an untouched starter notebook never overwrites a real cloud library.
+    function mergeLibraries(localNotes, cloudNotes, tombstones, localFolders, cloudFolders) {
+      const localById = new Map((localNotes || []).map(n => [n.id, n]));
+      const cloudById = new Map((cloudNotes || []).map(n => [n.id, n]));
+      const dropStarter = cloudNotes.length > 0;
+      const merged = [];
+      const seen = new Set();
+      const accept = note => {
+        if (!note || seen.has(note.id)) return;
+        const deletedAt = tombstones.get(note.id) || 0;
+        if (deletedAt >= (note.updatedAt || 0)) return;
+        seen.add(note.id);
+        merged.push(note);
+      };
+      for (const local of localNotes || []) {
+        if (dropStarter && isBlankStarter(local) && !cloudById.has(local.id)) continue;
+        const cloud = cloudById.get(local.id);
+        accept(cloud && (cloud.updatedAt || 0) > (local.updatedAt || 0) ? cloud : local);
+      }
+      const cloudOnly = (cloudNotes || []).filter(n => !localById.has(n.id))
+        .sort((a, b) => (a.__order || 0) - (b.__order || 0));
+      for (const cloud of cloudOnly) accept(cloud);
+      const folderById = new Map();
+      for (const folder of [...(cloudFolders || []), ...(localFolders || [])]) {
+        if (folder && typeof folder.id === "string" && typeof folder.name === "string")
+          folderById.set(folder.id, { id: folder.id, name: folder.name.slice(0, 60) });
+      }
+      for (const note of merged) delete note.__order;
+      return { notes: merged, folders: [...folderById.values()] };
+    }
+    // Exposed for debugging/tests in the console.
+    window.__bnCloudTest = { mergeLibraries, splitChunks, hashString };
+
+    function blobToBase64(blob) {
+      return blob.arrayBuffer().then(buffer => {
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000)
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return btoa(binary);
+      });
+    }
+    function base64ToBlob(base64, type) {
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return new Blob([bytes], { type: type || "application/octet-stream" });
+    }
+
+    // ------------------------------------------------------------ pull/merge
+    async function pullAndMerge() {
+      const bridge = await waitForBridge();
+      if (!bridge || !currentUser) return;
+      const [notebookSnap, tombstoneSnap, folderSnap, attachmentSnap] = await Promise.all([
+        getDocs(userCollection("notebooks")),
+        getDocs(userCollection("tombstones")),
+        getDoc(userRef("library", "state")),
+        getDocs(userCollection("attachments"))
+      ]);
+      knownTombstones = new Map(tombstoneSnap.docs.map(d => [d.id, d.data().deletedAt || 0]));
+      knownAttachments = new Map(attachmentSnap.docs.map(d => [d.id, {
+        hash: d.data().payloadHash || "", chunkCount: d.data().chunkCount || 0,
+        chunkHashes: d.data().chunkHashes || []
+      }]));
+      const cloudFolders = folderSnap.exists() ? (folderSnap.data().folders || []) : [];
+      knownFoldersHash = folderSnap.exists() ? (folderSnap.data().hash || "") : "";
+
+      const cloudNotes = [];
+      const nextKnownCloud = new Map();
+      for (const docSnap of notebookSnap.docs) {
+        const meta = docSnap.data();
+        if (meta.deleted) continue;
+        const payload = await downloadPayload(docSnap.ref, meta);
+        let note = null;
+        try { note = JSON.parse(payload); } catch (_) { continue; }
+        if (!note || note.id !== docSnap.id) continue;
+        note.__order = Number.isFinite(meta.order) ? meta.order : 0;
+        cloudNotes.push(note);
+        nextKnownCloud.set(docSnap.id, {
+          hash: meta.payloadHash || await hashString(payload),
+          chunkCount: meta.chunkCount || 0, chunkHashes: meta.chunkHashes || [],
+          updatedAt: meta.updatedAt || note.updatedAt || 0
+        });
+      }
+      knownCloud = nextKnownCloud;
+
+      const local = bridge.getSnapshot();
+      if (!local) return;
+      const merged = mergeLibraries(local.notes, cloudNotes, knownTombstones,
+        local.folders, cloudFolders);
+      if (!merged.notes.length) {
+        // Everything was deleted elsewhere; keep the local library rather
+        // than leaving the app with no notebook at all.
+        merged.notes = local.notes;
+        merged.folders = local.folders;
+      }
+      const changed = JSON.stringify(merged.notes) !== JSON.stringify(local.notes) ||
+        JSON.stringify(merged.folders) !== JSON.stringify(local.folders);
+
+      if (changed) {
+        // Download any attachment blobs this device is missing first, so
+        // restored notebooks render complete.
+        const assets = new Map();
+        const needed = new Set();
+        for (const note of merged.notes)
+          for (const id of note.attachmentIds || []) needed.add(id);
+        for (const id of needed) {
+          const existing = await bridge.readAttachment(id).catch(() => null);
+          if (existing) continue;
+          const metaSnap = attachmentSnap.docs.find(d => d.id === id);
+          if (!metaSnap) continue;
+          try {
+            const payload = await downloadPayload(metaSnap.ref, metaSnap.data());
+            assets.set(id, base64ToBlob(payload, metaSnap.data().mime));
+          } catch (error) {
+            console.warn("BetterNotes: attachment restore failed", id, error);
+          }
+        }
+        const activeStillThere = merged.notes.some(n => n.id === local.activeNoteId);
+        await bridge.applyRemoteLibrary({
+          notes: merged.notes, folders: merged.folders,
+          activeNoteId: activeStillThere ? local.activeNoteId : merged.notes[0].id,
+          assets
+        });
+      }
+    }
+
+    // ---------------------------------------------------------------- upload
+    async function uploadLocal() {
+      const bridge = await waitForBridge();
+      if (!bridge || !currentUser || !initialSyncDone) return;
+      if (bridge.isBusy()) { scheduleUpload(); return; }
+      const local = bridge.getSnapshot();
+      if (!local) return;
+
+      const foldersHash = await hashString(JSON.stringify(local.folders || []));
+      if (foldersHash !== knownFoldersHash) {
+        await setDoc(userRef("library", "state"),
+          { folders: local.folders || [], hash: foldersHash, updatedAt: Date.now() });
+        knownFoldersHash = foldersHash;
+      }
+
+      const localIds = new Set();
+      for (let index = 0; index < local.notes.length; index++) {
+        const note = local.notes[index];
+        localIds.add(note.id);
+        const deletedAt = knownTombstones.get(note.id) || 0;
+        if (deletedAt && (note.updatedAt || 0) > deletedAt) {
+          await deleteDoc(userRef("tombstones", note.id)).catch(() => {});
+          knownTombstones.delete(note.id);
+        }
+        const payload = JSON.stringify(note);
+        const hash = await hashString(payload);
+        const known = knownCloud.get(note.id);
+        if (known && known.hash === hash) continue;
+        const result = await uploadPayload(userRef("notebooks", note.id), {
+          id: note.id, title: note.title || "Untitled Note",
+          updatedAt: note.updatedAt || Date.now(), order: index,
+          attachmentIds: note.attachmentIds || [], deleted: false
+        }, payload, known);
+        knownCloud.set(note.id, { ...result, updatedAt: note.updatedAt || Date.now() });
+      }
+
+      // Notebooks that were in the cloud but are gone locally were deleted
+      // (or moved to Recently Deleted): propagate a tombstone so other
+      // devices remove them instead of resurrecting them.
+      const trashDeletedAt = new Map((local.trash || [])
+        .filter(entry => entry.type === "notebook" && entry.note)
+        .map(entry => [entry.note.id, entry.deletedAt || Date.now()]));
+      for (const [id, known] of [...knownCloud.entries()]) {
+        if (localIds.has(id)) continue;
+        const deletedAt = trashDeletedAt.get(id) || Date.now();
+        await setDoc(userRef("tombstones", id), { deletedAt });
+        knownTombstones.set(id, deletedAt);
+        await deletePayload(userRef("notebooks", id), known);
+        knownCloud.delete(id);
+      }
+      for (const [id, deletedAt] of trashDeletedAt.entries()) {
+        if (localIds.has(id) || knownTombstones.has(id)) continue;
+        await setDoc(userRef("tombstones", id), { deletedAt });
+        knownTombstones.set(id, deletedAt);
+      }
+
+      // Attachments (images / PDF backgrounds / audio) sync as chunked
+      // base64 payloads alongside the notebooks that reference them.
+      const attachmentIds = new Set();
+      for (const note of local.notes)
+        for (const id of note.attachmentIds || []) attachmentIds.add(id);
+      for (const id of attachmentIds) {
+        if (knownAttachments.has(id)) continue;
+        const blob = await bridge.readAttachment(id).catch(() => null);
+        if (!blob) continue;
+        const payload = await blobToBase64(blob);
+        const result = await uploadPayload(userRef("attachments", id), {
+          id, mime: blob.type || "application/octet-stream",
+          size: blob.size, updatedAt: Date.now()
+        }, payload, null);
+        knownAttachments.set(id, result);
+      }
+    }
+
+    async function runSync(kind) {
+      if (!currentUser) return;
+      if (syncRunning) { syncQueued = true; return; }
+      syncRunning = true;
+      refreshBadge();
+      try {
+        if (kind === "pull" || !initialSyncDone) {
+          await pullAndMerge();
+          initialSyncDone = true;
+        }
+        await uploadLocal();
+        if (navigator.onLine) setBadge("synced");
+      } catch (error) {
+        console.warn("BetterNotes cloud sync failed", error);
+        if (!navigator.onLine) setBadge("offline");
+        else {
+          setBadge("error", "Cloud sync failed: " + (error && error.code || error && error.message || "unknown error"));
+          const code = error && error.code || "";
+          if (code === "permission-denied")
+            errorToast("Cloud sync blocked — check the Firestore security rules");
+          else if (code === "not-found" || code === "unavailable")
+            errorToast("Cloud sync unavailable — check Firestore is created in Firebase");
+          else errorToast("Cloud sync failed — your notes are safe on this device");
+        }
+      } finally {
+        syncRunning = false;
+        refreshBadge();
+        if (syncQueued) { syncQueued = false; runSync("upload"); }
+      }
+    }
+    function scheduleUpload() {
+      if (!currentUser) return;
+      clearTimeout(uploadTimer);
+      uploadTimer = setTimeout(() => { uploadTimer = 0; runSync("upload"); }, UPLOAD_DEBOUNCE_MS);
+      refreshBadge();
+    }
+    function schedulePull() {
+      if (!currentUser || !initialSyncDone) return;
+      clearTimeout(pullTimer);
+      pullTimer = setTimeout(() => { pullTimer = 0; runSync("pull"); }, 600);
+    }
+    // Called by the app after every completed local save. Local saving has
+    // already finished at this point, so drawing is never delayed.
+    window.__bnNotifyLocalSave = () => scheduleUpload();
+
+    function startListeners() {
+      stopListeners();
+      const watch = (ref, isCollection) => {
+        const unsub = onSnapshot(ref, snapshot => {
+          if (snapshot.metadata && snapshot.metadata.hasPendingWrites) return;
+          if (isCollection && snapshot.docChanges &&
+              snapshot.docChanges().every(change => change.doc.metadata.hasPendingWrites)) return;
+          schedulePull();
+        }, error => console.warn("BetterNotes sync listener failed", error));
+        unsubscribers.push(unsub);
+      };
+      watch(userCollection("notebooks"), true);
+      watch(userCollection("tombstones"), true);
+      watch(userRef("library", "state"), false);
+    }
+    function stopListeners() {
+      for (const unsub of unsubscribers) { try { unsub(); } catch (_) {} }
+      unsubscribers = [];
+    }
+
+    // ------------------------------------------------------------------ auth
+    if (els.signIn) els.signIn.addEventListener("click", async () => {
+      els.signIn.disabled = true;
+      try {
+        await signInWithPopup(auth, provider);
+      } catch (error) {
+        const code = error && error.code || "";
+        if (code === "auth/popup-blocked" ||
+            code === "auth/operation-not-supported-in-this-environment" ||
+            code === "auth/cancelled-popup-request") {
+          try { await signInWithRedirect(auth, provider); return; }
+          catch (redirectError) {
+            const message = describeAuthError(redirectError);
+            if (message) toast(message);
+          }
+        } else {
+          const message = describeAuthError(error);
+          if (message) toast(message);
+        }
+      } finally {
+        els.signIn.disabled = false;
+      }
+    });
+    if (els.signOut) els.signOut.addEventListener("click", async () => {
+      els.signOut.disabled = true;
+      try {
+        clearTimeout(uploadTimer); uploadTimer = 0;
+        await Promise.race([runSync("upload"),
+          new Promise(resolve => setTimeout(resolve, 4000))]);
+        stopListeners();
+        setScope("");
+        await signOut(auth);
+        location.reload();
+      } catch (error) {
+        els.signOut.disabled = false;
+        toast("Sign out failed — try again");
+      }
+    });
+
+    window.addEventListener("online", () => { refreshBadge(); runSync("pull"); });
+    window.addEventListener("offline", refreshBadge);
+    window.addEventListener("pagehide", () => {
+      if (uploadTimer) { clearTimeout(uploadTimer); uploadTimer = 0; runSync("upload"); }
+    });
+
+    getRedirectResult(auth).catch(error => {
+      const message = describeAuthError(error);
+      if (message) toast(message);
+    });
+
+    onAuthStateChanged(auth, async user => {
+      const scope = currentScope();
+      if (user && user.uid !== scope) {
+        if (!scope) await migrateGuestLibraryTo(user.uid);
+        setScope(user.uid);
+        location.reload();
+        return;
+      }
+      if (!user && scope) {
+        setScope("");
+        location.reload();
+        return;
+      }
+      currentUser = user;
+      renderAuthUI();
+      if (user) {
+        await runSync("pull");
+        if (currentUser) startListeners();
+      } else {
+        stopListeners();
+        initialSyncDone = false;
+      }
+    });
+
+    renderAuthUI();
   </script>
 </body>
 </html>
