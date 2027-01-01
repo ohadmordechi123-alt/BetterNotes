@@ -87,7 +87,7 @@
   <style>
     :root {
       --bg-workspace: #F2F2F7;
-      --paper-shadow: 0 12px 32px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.04);
+      --paper-shadow: 0 3px 10px rgba(0, 0, 0, 0.09);
       --glass-bg: rgba(255, 255, 255, 0.78);
       --glass-bg-strong: rgba(255, 255, 255, 0.90);
       --glass-border: rgba(0, 0, 0, 0.09);
@@ -859,13 +859,16 @@
       gap: 6px;
       padding: 6px 10px;
       background: var(--glass-bg-strong);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
       border: 1px solid var(--glass-border);
       border-radius: 999px;
-      box-shadow: var(--glass-shadow);
+      box-shadow: 0 3px 12px rgba(0,0,0,.16);
       will-change: transform;
     }
+    .page-wrapper.page-drop-target { outline: 3px solid rgba(0,122,255,.68); outline-offset: 3px; }
+    .selection-outline { animation: selection-dash 1.2s linear infinite; }
+    @keyframes selection-dash { to { stroke-dashoffset: -18; } }
 
     #lasso-actions.visible {
       display: flex;
@@ -1605,12 +1608,21 @@
 
   <!-- Lasso Selection Floating Action Bar -->
   <div id="lasso-actions" aria-label="Selection actions">
+    <span class="lasso-label" aria-hidden="true">Recolor</span>
     <button class="lasso-swatch" data-color="#1C1C1E" style="background:#1C1C1E" title="Black"></button>
     <button class="lasso-swatch" data-color="#007AFF" style="background:#007AFF" title="Blue"></button>
     <button class="lasso-swatch" data-color="#FF3B30" style="background:#FF3B30" title="Red"></button>
     <button class="lasso-swatch" data-color="#28CD41" style="background:#28CD41" title="Green"></button>
     <div class="divider" style="height:18px;margin:0 2px;"></div>
+    <button class="lasso-btn" id="lasso-cut-btn" title="Cut">Cut</button>
+    <button class="lasso-btn" id="lasso-copy-btn" title="Copy">Copy</button>
+    <button class="lasso-btn" id="lasso-paste-btn" title="Paste" hidden>Paste</button>
     <button class="lasso-btn" id="lasso-duplicate-btn" title="Duplicate">Duplicate</button>
+    <button class="lasso-btn" id="lasso-thinner-btn" title="Reduce stroke width">− Width</button>
+    <button class="lasso-btn" id="lasso-thicker-btn" title="Increase stroke width">+ Width</button>
+    <button class="lasso-btn" id="lasso-front-btn" title="Bring to front">Front</button>
+    <button class="lasso-btn" id="lasso-back-btn" title="Send to back">Back</button>
+    <button class="lasso-btn" id="lasso-straighten-btn" title="Straighten selection">Straighten</button>
     <button class="lasso-btn danger" id="lasso-delete-btn" title="Delete">Delete</button>
   </div>
 
@@ -1823,8 +1835,8 @@
       let STORAGE_KEY = 'mathpad_pro_doc_v1';
       let NOTES_STORAGE_KEY = 'betternotes_notes_library_v1';
       // Fast trailing persistence with a maximum wait under continuous edits.
-      const AUTOSAVE_DEBOUNCE_MS = 400;
-      const AUTOSAVE_MAX_WAIT_MS = 1800;
+      const AUTOSAVE_DEBOUNCE_MS = 1000;
+      const AUTOSAVE_MAX_WAIT_MS = 2200;
       const LOCAL_MIRROR_MAX_CHARS = 900000;
       const RECOVERY_CACHE_NAME = 'betternotes-recovery-v1';
       const SAVE_RETRY_DELAYS = [750, 2000, 5000, 15000, 30000];
@@ -1901,10 +1913,6 @@
           || NOTEBOOK_COVERS[(Math.abs(index)||0)%NOTEBOOK_COVERS.length];
       }
 
-      // Hold-to-Snap dwell constants
-      const DWELL_MS = 450;
-      const DWELL_RADIUS_PX = 6;
-      const MIN_PATH_LEN_FOR_SNAP = 25;
       // =========================================================================
       // 2. STATE & DOCUMENT MODEL
       // =========================================================================
@@ -1948,7 +1956,6 @@
         undoStack: [],
         redoStack: [],
         shapes: { type: 'rect', color: '#007AFF', width: 3, dashed: false, fill: false },
-        autoSnap: true,
         autoStraighten: false,
         selection: null,
         shareOpen: false
@@ -2519,218 +2526,6 @@
         return {type,cx,cy,width,height,angle:0};
       }
 
-      // Recognition uses raw, evenly spaced samples, independent of display rate,
-      // velocity, pressure and the selected handwriting stabilizer.
-      function sampleStroke(raw) {
-        if (raw.length<2) return null;
-        const lengths=[0];
-        let length=0;
-        for (let i=1;i<raw.length;i++) {
-          length+=distance(raw[i-1],raw[i]);
-          lengths.push(length);
-        }
-        if (length<MIN_PATH_LEN_FOR_SNAP) return null;
-        const n=clamp(Math.ceil(length/1.7),64,220), pts=[];
-        for (let i=0,j=1;i<=n;i++) {
-          const d=i*length/n;
-          while (j<raw.length-1 && lengths[j]<d) j++;
-          const a=raw[j-1], b=raw[j];
-          pts.push(plus(a,delta(b,a),(d-lengths[j-1])/Math.max(.000001,lengths[j]-lengths[j-1])));
-        }
-        // Ignore the extra path length from nib jitter without rounding corners.
-        const b=bounds(pts);
-        const skeleton=rdpSimplify(pts,Math.max(.95,Math.hypot(b.maxX-b.minX,b.maxY-b.minY)*.011));
-        const travel=skeleton.reduce((sum,p,i)=>sum+(i?distance(p,skeleton[i-1]):0),0);
-        return {pts,length:travel};
-      }
-
-      // Find the longest shaft between simplified extrema. A head needs evidence
-      // of a reversal and lateral travel local to that tip, in either drawing order.
-      function detectArrow(pts,length,D) {
-        const v=rdpSimplify(pts,Math.max(1.4,D*.017));
-        if (v.length<3 || v.length>44) return null;
-        let a,b,L=0;
-        for (let i=0;i<v.length;i++) for(let j=i+1;j<v.length;j++) {
-          const d=distance(v[i],v[j]);
-          if (d>L) { a=v[i]; b=v[j]; L=d; }
-        }
-        if (L<24 || length<L*1.045 || length>L*4.4) return null;
-        const u=axis(angleOf(a,b)), normal=point(-u.y,u.x);
-        const profile=pts.map(p=>({t:dot(delta(p,a),u)/L, y:dot(delta(p,a),normal)/L}));
-        const shaft=profile.filter(p=>p.t>.32 && p.t<.68);
-        if (!shaft.length || shaft.some(p=>Math.abs(p.y)>.083) ||
-            shaft.reduce((s,p)=>s+Math.abs(p.y),0)/shaft.length>.038) return null;
-        function headAt(reverse) {
-          const local=profile.map(p=>({t:reverse?1-p.t:p.t,y:p.y})).filter(p=>p.t<.36);
-          if (local.some(p=>Math.abs(p.y)>.285)) return false;
-          const threshold=Math.max(.021,2.8/L);
-          const wings=local.filter(p=>p.t>.032 && p.t<.35 && Math.abs(p.y)>threshold &&
-            Math.abs(p.y)>.205*p.t && Math.abs(p.y)<2.3*p.t);
-          if (!wings.length) return false;
-          const turn=v.some((p,i)=>i>0 && i<v.length-1 && distance(p,reverse?b:a)<.062*L &&
-                                    interiorAngleDeg(v[i-1],p,v[i+1])<115);
-          return turn || (wings.some(p=>p.y>0) && wings.some(p=>p.y<0));
-        }
-        const left=headAt(false), right=headAt(true);
-        if (!left && !right) return null;
-        if (profile.some(p=>Math.abs(p.y)>.07 && !(p.t<.36 && left) && !(p.t>.64 && right))) return null;
-        return left && !right ? makeLine(b,a,true) : makeLine(a,b,true,left && right);
-      }
-
-      function fitOval(pts) {
-        let x=0,y=0,xx=0,xy=0,yy=0;
-        for (const p of pts) { x+=p.x; y+=p.y; }
-        x/=pts.length; y/=pts.length;
-        for (const p of pts) {
-          xx+=(p.x-x)**2; xy+=(p.x-x)*(p.y-y); yy+=(p.y-y)**2;
-        }
-        // Search around the principal axis. The scoring term is normalized
-        // radial error, so a long, thin, rotated ellipse still fits.
-        const theta=.5*Math.atan2(2*xy,xx-yy);
-        let best=null;
-        for (const a of [theta,0,theta-.08,theta+.08,theta-.16,theta+.16]) {
-          const r=computeRotatedRectFromPoints(pts,a);
-          let rx=r.width/2, ry=r.height/2;
-          if (Math.min(rx,ry)<4) continue;
-          let err=0;
-          for (const p of pts) {
-            const q=rotate(point(p.x-r.cx,p.y-r.cy),-a);
-            err+=(Math.hypot(q.x/rx,q.y/ry)-1)**2;
-          }
-          err=Math.sqrt(err/pts.length);
-          if (!best || err<best.err) {
-            let angle=magnet(a,4);
-            if (Math.max(rx,ry)/Math.min(rx,ry)<1.13) { rx=ry=(rx+ry)/2; angle=0; }
-            best={err,shape:{type:'ellipse',cx:r.cx,cy:r.cy,rx,ry,angle}};
-          }
-        }
-        return best;
-      }
-
-      function fitLoop(pts,D,L) {
-        // Start at a radial extreme to avoid treating the pen-down seam
-        // as a corner when a stroke starts mid-edge.
-        let far=0; const centroid=pts.reduce((p,q)=>plus(p,q,1/pts.length),point(0,0));
-        for (let i=1;i<pts.length;i++) if (distance(pts[i],centroid)>distance(pts[far],centroid)) far=i;
-        const loop=[...pts.slice(far),...pts.slice(0,far+1)];
-        let verts=rdpSimplify(loop,Math.max(1.75,.033*D)).slice(0,-1);
-        if (verts.length>24 || verts.length<3) return null;
-        for (let i=verts.length-1;i>=0 && verts.length>3;i--) {
-          const j=(i+1)%verts.length;
-          if (distance(verts[i],verts[j])<D*.126) {
-            const a=verts[(i+verts.length-1)%verts.length], b=verts[(j+1)%verts.length];
-            const near=mid(verts[i],verts[j]);
-            let corner=near, best=0;
-            for(const q of pts) {
-              if(distance(q,near)>D*.126) continue;
-              const score=pointToSegmentDistSq(q.x,q.y,a.x,a.y,b.x,b.y);
-              if(score>best) {best=score;corner=q;}
-            }
-            verts[j]=corner; verts.splice(i,1);
-          }
-        }
-        // Refine corners against the sampled stroke. RDP sometimes places a
-        // split a few samples down either side of a rounded or noisy corner.
-        if (verts.length>=3) {
-          verts=verts.map((v,i)=>{
-            const left=verts[(i+verts.length-1)%verts.length], right=verts[(i+1)%verts.length];
-            const radius=Math.min(D*.11,distance(v,left)*.48,distance(v,right)*.48);
-            let best=v, score=pointToSegmentDistSq(v.x,v.y,left.x,left.y,right.x,right.y);
-            for (const q of pts) {
-              if (distance(v,q)>radius) continue;
-              const d=pointToSegmentDistSq(q.x,q.y,left.x,left.y,right.x,right.y);
-              if (d>score) { best=q; score=d; }
-            }
-            return point(best.x,best.y);
-          });
-        }
-        verts=filterCollinearPolygonVertices(verts,150);
-        const k=verts.length, next=i=>verts[(i+1)%k];
-        const angles=verts.map((p,i)=>interiorAngleDeg(verts[(i+k-1)%k],p,next(i)));
-        const perimeter=verts.reduce((sum,p,i)=>sum+distance(p,next(i)),0);
-        if (L>perimeter*1.42 || L<perimeter*.77) return null;
-        const oval=fitOval(pts);
-        let residual=0;
-        for (const p of pts) {
-          let best=Infinity;
-          for (let i=0;i<k;i++) {
-            const a=verts[i], b=next(i);
-            best=Math.min(best,pointToSegmentDistSq(p.x,p.y,a.x,a.y,b.x,b.y));
-          }
-          residual+=best;
-        }
-        residual=Math.sqrt(residual/pts.length)/D;
-        const polygon=k<=10 && angles.every(a=>a>=13) && residual<.028;
-        const round=oval && oval.err<.115;
-        if (round && (!polygon || (k>=5 && (residual>.011 || oval.err<residual*3.7)))) return oval.shape;
-        if (!polygon) return null;
-        if (k===4) {
-          // Average directions modulo a right angle. Long sides give more
-          // reliable orientation when the drawn box is tall or narrow.
-          let x=0, y=0;
-          verts.forEach((v,i)=>{
-            const alpha=angleOf(v,next(i))*4, weight=distance(v,next(i))**2;
-            x+=Math.cos(alpha)*weight; y+=Math.sin(alpha)*weight;
-          });
-          const theta=Math.atan2(y,x)/4;
-          const fitted=computeRotatedRectFromPoints(verts,theta);
-          const {width:w,height:h}=fitted;
-          const short=Math.min(w,h), long=Math.max(w,h);
-          if (short<5) return null;
-          // A small overshoot can skew the angle of a short end. Check the
-          // perimeter too, without forcing arbitrary quadrilaterals into boxes.
-          const nearRight=angles.every(a=>Math.abs(a-90)<21);
-          const narrow=long>short*3 && angles.every(a=>Math.abs(a-90)<39) && pts.every(p=>{
-            const q=rotate(point(p.x-fitted.cx,p.y-fitted.cy),-theta);
-            return Math.min(Math.abs(Math.abs(q.x)-w/2),Math.abs(Math.abs(q.y)-h/2))<short*.22;
-          });
-          if(nearRight || narrow) {
-            const rect=computeRotatedRectFromPoints(verts,magnet(theta,7));
-            if (Math.max(rect.width,rect.height)/Math.min(rect.width,rect.height)<1.13)
-              rect.width=rect.height=(rect.width+rect.height)/2;
-            return {type:'rect',...rect};
-          }
-        }
-        if (k>=4) {
-          // Reject scribbles and crossing outlines, allow simple concave polygons.
-          const side=(a,b,c)=>(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
-          for(let i=0;i<k;i++) for(let j=i+2;j<k;j++) {
-            const a=verts[i],b=next(i),c=verts[j],d=next(j);
-            if(side(a,b,c)*side(a,b,d)<0 && side(c,d,a)*side(c,d,b)<0) return null;
-          }
-        }
-        let area=0;
-        for(let i=0;i<k;i++) {
-          const a=verts[i], b=next(i);
-
-          if (k<=4) {
-            const t=distance(a,b)*.075;
-            if (Math.abs(a.y-b.y)<t) a.y=b.y=(a.y+b.y)/2;
-            else if (Math.abs(a.x-b.x)<t) a.x=b.x=(a.x+b.x)/2;
-          }
-        }
-        for(let i=0;i<k;i++) area+=verts[i].x*next(i).y-next(i).x*verts[i].y;
-        if (Math.abs(area)<D*D*.07) return null;
-        return {type:'polygon',points:verts,angle:0};
-      }
-
-      function classifyShape(raw) {
-        const sampled=sampleStroke(raw);
-        if (!sampled) return null;
-        const {pts,length}=sampled, b=bounds(pts), D=Math.hypot(b.maxX-b.minX,b.maxY-b.minY);
-        if (D<13) return null;
-        const a=pts[0], z=pts[pts.length-1], gap=distance(a,z);
-        if (gap<Math.max(7,D*.22) && length>D*1.65) {
-          const loop=fitLoop(pts,D,length);
-          if (loop) return loop;
-        }
-        const arrow=detectArrow(pts,length,D);
-        if (arrow) return arrow;
-        if (gap/length<.84) return null;
-        const limit=Math.max(3.4,gap*.063);
-        return pts.every(p=>pointToSegmentDistSq(p.x,p.y,a.x,a.y,z.x,z.y)<=limit**2) ? makeLine(a,z) : null;
-      }
-
       // =========================================================================
       // 4. RESOLUTION-INDEPENDENT PAPER
       // =========================================================================
@@ -2779,7 +2574,7 @@
           ctx.fill();
         }
       }
-      function drawPaperBackground(ctx,type,tint,box,paperCount=defaultPaperCount(type)){
+      function drawPaperBackgroundDirect(ctx,type,tint,box,paperCount=defaultPaperCount(type)){
         const x0=box?.minX??0,y0=box?.minY??0,x1=box?.maxX??PAGE_W,y1=box?.maxY??PAGE_H;
         const dark=tint==='dark',count=normalizePaperCount(paperCount,type);
         ctx.save();ctx.fillStyle=tintColor(tint);ctx.fillRect(0,0,PAGE_W,PAGE_H);
@@ -2804,6 +2599,31 @@
           ctx.stroke();
         }
         ctx.restore();
+      }
+
+
+      const paperBackgroundCache=new Map();
+      const PAPER_CACHE_LIMIT=4;
+      function drawPaperBackground(ctx,type,tint,box,paperCount=defaultPaperCount(type)){
+        const normalized=normalizePaperType(type),count=normalizePaperCount(paperCount,normalized);
+        const transform=ctx.getTransform?.(),targetRatio=transform?Math.max(Math.abs(transform.a),Math.abs(transform.d)):1;
+        const ratio=clamp(Math.ceil(targetRatio*2)/2,1,1.5);
+        const key=[normalized,tint||'white',count,ratio,PAGE_W+'x'+PAGE_H].join('|');
+        let cached=paperBackgroundCache.get(key);
+        if(cached){paperBackgroundCache.delete(key);paperBackgroundCache.set(key,cached);}
+        else{
+          const canvas=document.createElement('canvas');
+          canvas.width=Math.ceil(PAGE_W*ratio);canvas.height=Math.ceil(PAGE_H*ratio);
+          const bg=canvas.getContext('2d');
+          if(!bg){drawPaperBackgroundDirect(ctx,normalized,tint,box,count);return;}
+          bg.setTransform(ratio,0,0,ratio,0,0);
+          drawPaperBackgroundDirect(bg,normalized,tint,null,count);
+          cached=canvas;paperBackgroundCache.set(key,cached);
+          while(paperBackgroundCache.size>PAPER_CACHE_LIMIT)paperBackgroundCache.delete(paperBackgroundCache.keys().next().value);
+        }
+        const x0=clamp(box?.minX??0,0,PAGE_W),y0=clamp(box?.minY??0,0,PAGE_H);
+        const x1=clamp(box?.maxX??PAGE_W,0,PAGE_W),y1=clamp(box?.maxY??PAGE_H,0,PAGE_H);
+        if(x1>x0&&y1>y0)ctx.drawImage(cached,x0*ratio,y0*ratio,(x1-x0)*ratio,(y1-y0)*ratio,x0,y0,x1-x0,y1-y0);
       }
 
       function clipCuts(ctx,cuts) {
@@ -3085,7 +2905,6 @@
         const mask=markerBuffer.ctx,ctx=preview.ctx,paint=markerPaint(item);
         let dirty;
         if(item.shape){
-          // The recognizer can replace freehand ink while the pen is still down.
           dirty=mergeBBox(a.dirty,item.bbox);
           mask.clearRect(0,0,PAGE_W+1,PAGE_H+1);
         }else dirty=from?bounds(points.slice(from-1),item.thickness/2+3):item.bbox;
@@ -3188,10 +3007,12 @@
         const c=state.camera;
         return point(c.offsetX+x*c.scale,c.offsetY+(i*STRIDE+y)*c.scale);
       }
-      let toolbarHeight=106;
+      let toolbarHeight=106,toolbarBottomCache=106;
       function measureToolbarHeight(){
         if(state.paperMenuOpen || toolbarDrag || state.lockedActive)return;
         const height=toolbarContainer.offsetHeight;
+        const bottom=toolbarContainer.getBoundingClientRect().bottom;
+        if(Number.isFinite(bottom))toolbarBottomCache=bottom;
         if(height>0 && height!==toolbarHeight){
           toolbarHeight=height;
           if(ready && !action && !gesture)cameraFrame();
@@ -3308,7 +3129,7 @@
         ctx.setTransform(px/w,0,0,py/h,-x*px/w,-y*py/h);
         ctx.lineCap=ctx.lineJoin='round';
         view.crop={minX:x,minY:y,maxX:x+w,maxY:y+h};
-        view.ratio=ratio;
+        view.ratio=scale;
       }
       function visibleCrop(i){
         const c=state.camera,s=c.scale,pad=24;
@@ -3354,7 +3175,67 @@
         detailTimer=setTimeout(updateDetail,65);
       }
       const preview=createCanvas('active-canvas',false);
-      let releaseTimer=0;
+      let releaseTimer=0,globalDragCanvas=null,globalDragCtx=null,dragLastFrame=0,dragTargetIndex=-1;
+      let selectionClipboard=null,pasteArmed=false;
+      function ensureGlobalDragCanvas(){
+        if(!globalDragCanvas){
+          globalDragCanvas=document.createElement('canvas');globalDragCanvas.id='global-drag-layer';
+          Object.assign(globalDragCanvas.style,{position:'fixed',pointerEvents:'none',zIndex:'850',display:'none'});
+          document.body.appendChild(globalDragCanvas);globalDragCtx=globalDragCanvas.getContext('2d');
+        }
+        const dpr=Math.min(1.5,4094/metrics.width,4094/metrics.height,Math.sqrt(4400000/(metrics.width*metrics.height)));
+        const width=Math.max(1,Math.ceil(metrics.width*dpr)),height=Math.max(1,Math.ceil(metrics.height*dpr));
+        if(globalDragCanvas.width!==width)globalDragCanvas.width=width;
+        if(globalDragCanvas.height!==height)globalDragCanvas.height=height;
+        Object.assign(globalDragCanvas.style,{left:metrics.left+'px',top:metrics.top+'px',width:metrics.width+'px',height:metrics.height+'px',display:'block'});
+        return dpr;
+      }
+      function paintGlobalDrag(a){
+        if(!a?.globalDrag)return;
+        const dpr=ensureGlobalDragCanvas(),ctx=globalDragCtx,s=state.camera.scale;
+        ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,globalDragCanvas.width,globalDragCanvas.height);
+        ctx.bnDark=darkPage(state.doc.pages[a.i]);ctx.bnExport=false;
+        ctx.setTransform(dpr*s,0,0,dpr*s,dpr*state.camera.offsetX,dpr*(state.camera.offsetY+a.i*STRIDE*s));
+        for(const item of a.draft)drawStrokeItem(ctx,item);
+      }
+      function clearGlobalDrag(a,restore=true){
+        for(const view of pageViews.values())view.wrapper.classList.remove('page-drop-target');
+        dragTargetIndex=-1;
+        if(globalDragCanvas){globalDragCanvas.style.display='none';globalDragCtx?.clearRect(0,0,globalDragCanvas.width,globalDragCanvas.height);}
+        if(restore&&a?.globalDrag)renderBase(a.i);
+      }
+      function updateDragTarget(a){
+        let target=-1;
+        if(a?.screen){
+          const world=screenToWorld(a.screen.x,a.screen.y),candidate=Math.floor(world.y/STRIDE);
+          const localY=world.y-candidate*STRIDE;
+          if(candidate>=0&&candidate<state.doc.pages.length&&world.x>=0&&world.x<=PAGE_W&&localY>=0&&localY<=PAGE_H)target=candidate;
+        }
+        for(const [index,view] of pageViews)view.wrapper.classList.toggle('page-drop-target',index===target&&index!==a.i);
+        a.targetIndex=target;dragTargetIndex=target;
+      }
+      function beginGlobalDrag(a){
+        a.globalDrag=true;a.screen=a.screen||point(metrics.width/2,metrics.height/2);a.lastScreen={...a.screen};dragLastFrame=performance.now();
+        const page=state.doc.pages[a.i],ids=new Set(a.items.map(item=>item.id));
+        renderBase(a.i,{...page,strokes:page.strokes.filter(item=>!ids.has(item.id))});
+        paintGlobalDrag(a);updateDragTarget(a);
+      }
+      function updateDragAutoScroll(a){
+        if(!a?.globalDrag||!a.screen)return false;
+        const top=Math.max(0,70-a.screen.y),bottom=Math.max(0,70-(metrics.height-a.screen.y));
+        if(!top&&!bottom){dragLastFrame=performance.now();return false;}
+        const now=performance.now(),dt=clamp((now-(dragLastFrame||now))/1000,0,.04);dragLastFrame=now;
+        const depth=Math.max(top,bottom)/70,sign=top>0?1:-1;
+        const speed=(80+220*depth*depth)*sign;
+        const old=state.camera.offsetY;
+        state.camera.offsetY+=speed*dt;clampCameraToPaper();
+        if(Math.abs(state.camera.offsetY-old)<.01)return false;
+        applyCameraTransform();
+        const p=screenToPage(a.screen.x,a.screen.y,a.i);a.last=point(p.x,p.y);
+        a.distance=Math.max(a.distance,distance(a.last,a.start)*state.camera.scale);
+        return true;
+      }
+
       function releaseDraftBuffers(){
         clearTimeout(releaseTimer);
         if(action)return;
@@ -3395,7 +3276,7 @@
         label.className='page-label-corner';label.textContent=i+1;
         const base=createCanvas('base-canvas');
         wrapper.append(base.canvas,label);pagesContainer.appendChild(wrapper);
-        const view={wrapper,...base,id:page.id};
+        const view={wrapper,...base,id:page.id,committedCanvas:base.canvas};
         pageViews.set(i,view);renderBase(i);
         return view;
       }
@@ -3406,8 +3287,9 @@
       }
       function refreshPages(){
         const {scale:s,offsetY:y}=state.camera,pages=state.doc.pages,last=pages.length-1;
-        const first=clamp(Math.floor((-y-150)/(STRIDE*s)),0,last);
-        const end=clamp(Math.floor((metrics.height-y+150)/(STRIDE*s)),0,last);
+        const guard=STRIDE*s;
+        const first=clamp(Math.floor((-y-guard)/(STRIDE*s)),0,last);
+        const end=clamp(Math.floor((metrics.height-y+guard)/(STRIDE*s)),0,last);
         for(const [i,v] of pageViews){
           if(i<first || i>end || v.id!==pages[i]?.id)disposePage(i,v);
         }
@@ -3451,7 +3333,7 @@
         if(!ready)return;
         const revision=Math.max(Date.now(),prefsRevision+1);
         prefsRevision=revision;
-        const prefs={revision,autoSnap:state.autoSnap,autoStraighten:state.autoStraighten,shapes:{...state.shapes},toolbarDock:state.toolbarDock,
+        const prefs={revision,autoStraighten:state.autoStraighten,shapes:{...state.shapes},toolbarDock:state.toolbarDock,
           darkMode:state.darkMode,collapsedFolders:[...collapsedFolders],
           pen:{...state.pen},highlighter:{...state.highlighter},eraser:{...state.eraser}};
         let local=false;
@@ -3499,6 +3381,14 @@
       let libraryKey=':betternotes:library:3';
       let libraryStageKey=':betternotes:library:staging';
       let libraryBackupKey='backup_latest';
+      const persistedPageRefs=new Map(),pageIndexCache=new Map(),dirtyPageIds=new Map(),recoveryPageIds=new Map();
+      const pageStorageKey=(noteId,pageId)=>libraryKey+':page:'+noteId+':'+pageId;
+      const pageIndexStorageKey=noteId=>libraryKey+':page-index:'+noteId;
+      function markPageDirty(pageId,noteId=activeNoteId){
+        if(!noteId||!pageId)return;
+        if(!dirtyPageIds.has(noteId))dirtyPageIds.set(noteId,new Set());
+        dirtyPageIds.get(noteId).add(pageId);
+      }
       let ready=false,persistSerial=0,revision=0,exclusive=false;
       let mirrorRevision=0,writing=false;
       let lastRevisionKey=NOTES_STORAGE_KEY+'_revision';
@@ -3555,6 +3445,57 @@
           return validLibraryRecord(record)?record:null;
         }catch(_){return null;}
       }
+      function pageRecoveryRequest(noteId,pageId){
+        const url=new URL(recoveryCacheRequest().url);
+        url.searchParams.set('__betternotes_page',noteId+'|'+pageId);
+        return new Request(url.href,{method:'GET'});
+      }
+      async function writeRecoveryPage(noteId,page){
+        if(!window.caches||typeof Response!=='function')return false;
+        try{
+          const cache=await caches.open(RECOVERY_CACHE_NAME),request=pageRecoveryRequest(noteId,page.id);
+          await cache.put(request,new Response(JSON.stringify({noteId,pageId:page.id,page}),{headers:{'Content-Type':'application/json'}}));
+          if(!recoveryPageIds.has(noteId))recoveryPageIds.set(noteId,new Set());
+          recoveryPageIds.get(noteId).add(page.id);
+          return true;
+        }catch(_){return false;}
+      }
+      async function readRecoveryPage(noteId,pageId){
+        if(!window.caches)return null;
+        try{
+          const cache=await caches.open(RECOVERY_CACHE_NAME),response=await cache.match(pageRecoveryRequest(noteId,pageId));
+          if(!response)return null;
+          const record=await response.json();
+          return record?.noteId===noteId&&record?.pageId===pageId&&record?.page?.id===pageId?record:null;
+        }catch(_){return null;}
+      }
+      async function hydratePageStore(json){
+        const data=JSON.parse(json);
+        for(const note of data.notes||[]){
+          const ref=note.pageStore;
+          if(ref?.version!==1||!Array.isArray(ref.pageIds)||!note.doc)continue;
+          const ids=ref.pageIds,pages=[];
+          pageIndexCache.set(note.id,ids.slice());
+          for(const id of ids){
+            let record=null;
+            if(dbHandle)try{record=await readAttachment(pageStorageKey(note.id,id));}catch(_){}
+            if(!record?.page||record.noteId!==note.id||record.pageId!==id)record=await readRecoveryPage(note.id,id);
+            if(!record?.page||record.page.id!==id)throw Error('A notebook page could not be restored from local storage');
+            pages.push(record.page);
+          }
+          note.doc={...note.doc,pages};delete note.pageStore;
+        }
+        return JSON.stringify(data);
+      }
+      function rememberPersistedPages(notes){
+        for(const note of notes||[]){
+          const pages=note.doc?.pages;
+          if(!Array.isArray(pages))continue;
+          pageIndexCache.set(note.id,pages.map(page=>page.id));
+          persistedPageRefs.set(note.id,new Map(pages.map(page=>[page.id,page])));
+          dirtyPageIds.delete(note.id);
+        }
+      }
       function localMirror(record){
         if(record.revision<mirrorRevision || record.json.length>LOCAL_MIRROR_MAX_CHARS || !validLibraryRecord(record))return false;
         const previous=safeRead(NOTES_STORAGE_KEY);
@@ -3602,6 +3543,7 @@
         const snapshot={version:3,revision,activeNoteId:selectedId,notes:nextNotes,folders,trash:Array.isArray(nextTrash)?nextTrash:[]};
         const staged=snapshotRecord(JSON.stringify(snapshot),snapshot.revision);
         if(!validLibraryRecord(staged))throw Error('The staged library is invalid');
+        let indexedWritten=false;
         try {
           if(!dbHandle)throw Error('No indexed storage');
           await new Promise((resolve,reject)=>{
@@ -3609,6 +3551,11 @@
             tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error||Error('Staging write failed'));
             try {
               if(assets)for(const [id,blob] of assets)store.put(blob,mediaKey(id));
+              for(const note of nextNotes){
+                const pages=note.doc?.pages;if(!Array.isArray(pages))continue;
+                store.put({noteId:note.id,pageIds:pages.map(page=>page.id),revision:snapshot.revision},pageIndexStorageKey(note.id));
+                for(const page of pages)store.put({noteId:note.id,pageId:page.id,page,revision:snapshot.revision},pageStorageKey(note.id,page.id));
+              }
               store.put(staged,libraryStageKey);
             } catch(err) {try{tx.abort();}catch(_){}reject(err);}
           });
@@ -3623,11 +3570,15 @@
           const [primary,backup]=await Promise.all([readAttachment(libraryKey),readAttachment(libraryBackupKey)]);
           if(primary?.revision!==verified.revision||backup?.revision!==verified.revision||primary.json!==verified.json||backup.json!==verified.json)
             throw Error('Published library verification failed');
+          indexedWritten=true;
           // Keep an additional large-snapshot recovery copy in Cache Storage.
           // It is best-effort when IndexedDB has already committed successfully.
+          for(const note of nextNotes)if(Array.isArray(note.doc?.pages))
+            await Promise.all(note.doc.pages.map(page=>writeRecoveryPage(note.id,page)));
           await writeRecoveryCache(verified,true);
           if(serial===persistSerial) {
             markDurable(verified);safeDelete(STORAGE_KEY);saveWarning.hidden=true;
+            if(indexedWritten)rememberPersistedPages(nextNotes);
             try{window.__bnNotifyLocalSave&&window.__bnNotifyLocalSave();}catch(_){}
           }
         } catch(err) {
@@ -3640,6 +3591,72 @@
           try{window.__bnNotifyLocalSave&&window.__bnNotifyLocalSave();}catch(_){}
         }
         return staged;
+      }
+      async function writeIncrementalLibrary(){
+        if(storageBlocked)throw Error('Saved library cannot be replaced');
+        if(!Array.isArray(notesLibrary)||!notesLibrary.length)throw Error('Refusing to save an empty library');
+        if(!dbHandle)throw Error('No indexed storage');
+        const serial=++persistSerial;
+        revision=Math.max(Date.now(),revision+1);
+        const pageWrites=[],cachePageWrites=[],noteRecords=[];
+        for(const note of notesLibrary){
+          const pages=note.doc?.pages;
+          if(!Array.isArray(pages)){noteRecords.push(note);continue;}
+          const pageIds=pages.map(page=>page.id),oldIds=pageIndexCache.get(note.id);
+          const dirty=dirtyPageIds.get(note.id)||new Set(),known=persistedPageRefs.get(note.id);
+          const cachedIds=recoveryPageIds.get(note.id)||new Set();
+          for(const page of pages){
+            const needsPage=!oldIds||dirty.has(page.id)||(known&&known.get(page.id)!==page);
+            if(needsPage)pageWrites.push({noteId:note.id,page});
+            if(!cachedIds.has(page.id)||needsPage)cachePageWrites.push({noteId:note.id,page});
+          }
+          const doc={...note.doc,pages:[]};
+          noteRecords.push({...note,doc,pageStore:{version:1,pageIds}});
+        }
+        const snapshot={version:3,revision,activeNoteId,notes:noteRecords,folders:notebookFolders,trash:Array.isArray(recentlyDeleted)?recentlyDeleted:[]};
+        const staged=snapshotRecord(JSON.stringify(snapshot),snapshot.revision);
+        if(!validLibraryRecord(staged))throw Error('The staged page manifest is invalid');
+        try{
+          await new Promise((resolve,reject)=>{
+            const tx=dbHandle.transaction('files','readwrite'),store=tx.objectStore('files');
+            tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error||Error('Page save failed'));
+            try{
+              for(const write of pageWrites)store.put({noteId:write.noteId,pageId:write.page.id,page:write.page,revision:snapshot.revision},pageStorageKey(write.noteId,write.page.id));
+              for(const note of notesLibrary){
+                const pages=note.doc?.pages;if(!Array.isArray(pages))continue;
+                const ids=pages.map(page=>page.id),old=pageIndexCache.get(note.id)||[];
+                for(const removed of old)if(!ids.includes(removed))store.delete(pageStorageKey(note.id,removed));
+                store.put({noteId:note.id,pageIds:ids,revision:snapshot.revision},pageIndexStorageKey(note.id));
+              }
+              store.put(staged,libraryStageKey);store.put(staged,libraryKey);store.put(staged,libraryBackupKey);
+            }catch(error){try{tx.abort();}catch(_){}reject(error);}
+          });
+          const verified=await readAttachment(libraryKey);
+          if(verified?.revision!==staged.revision||verified.json!==staged.json)throw Error('Page manifest verification failed');
+          const cacheResults=await Promise.all(cachePageWrites.map(write=>writeRecoveryPage(write.noteId,write.page)));
+          if(cacheResults.every(Boolean))await writeRecoveryCache(verified,true);
+          for(const note of notesLibrary){
+            const pages=note.doc?.pages;if(!Array.isArray(pages))continue;
+            const ids=pages.map(page=>page.id);pageIndexCache.set(note.id,ids);
+            const refs=new Map(pages.map(page=>[page.id,page]));persistedPageRefs.set(note.id,refs);
+            const dirty=dirtyPageIds.get(note.id);
+            if(dirty){for(const id of [...dirty])if(refs.get(id)===undefined||pageWrites.some(w=>w.noteId===note.id&&w.page.id===id&&refs.get(id)===w.page))dirty.delete(id);if(!dirty.size)dirtyPageIds.delete(note.id);}
+          }
+          if(serial===persistSerial){
+            try{localStorage.setItem(lastRevisionKey,String(snapshot.revision));}catch(_){}
+            saveWarning.hidden=true;
+            try{window.__bnNotifyLocalSave&&window.__bnNotifyLocalSave();}catch(_){}
+          }
+          return verified;
+        }catch(error){
+          // If IndexedDB is unavailable or a page write fails, write a complete
+          // verified snapshot to the existing recovery mirrors.
+          return writeLibraryRaw();
+        }
+      }
+      function enqueueIncrementalWrite(){
+        const task=libraryWriteChain.catch(()=>{}).then(()=>writeIncrementalLibrary());
+        libraryWriteChain=task;return task;
       }
       function enqueueLibraryWrite(...args) {
         const task=libraryWriteChain.catch(()=>{}).then(()=>writeLibraryRaw(...args));
@@ -3661,7 +3678,7 @@
         cancelSaveTimer();clearTimeout(retryTimer);retryTimer=0;
         syncCurrentNote();needsSave=false;dirtySince=null;setSaveStatus('saving');
         writing=true;
-        const attempt=++saveAttemptSerial,pending=enqueueLibraryWrite();
+        const attempt=++saveAttemptSerial,pending=enqueueIncrementalWrite();
         return pending.then(()=>{
           if(attempt===saveAttemptSerial){
             writing=false;
@@ -3693,7 +3710,12 @@
       }
       function scheduleSave(){
         const note=currentNoteRecord();
-        if(note && !note.locked){note.doc=state.doc;note.attachmentIds=documentAttachmentIds(state.doc);touchBook(note);}
+        if(note&&!note.locked){
+          note.doc=state.doc;note.attachmentIds=documentAttachmentIds(state.doc);touchBook(note);
+          const known=persistedPageRefs.get(note.id);
+          if(!known)for(const page of state.doc.pages)markPageDirty(page.id,note.id);
+          else for(const page of state.doc.pages)if(known.get(page.id)!==page)markPageDirty(page.id,note.id);
+        }
         mutationVersion++;lastEmergencyVersion=-1;
         needsSave=true;queueSave();
       }
@@ -3734,15 +3756,16 @@
         if(knownRevision>(candidates[0]?.record.revision||0))throw Error('Newer notebook storage unavailable');
         if(candidates.length) {
           const chosen=candidates[0];
-          if(chosen.kind!=='primary' && dbHandle) {
+          let hydrated;
+          try{hydrated=await hydratePageStore(chosen.record.json);}
+          catch(error){throw Error('The newest saved notebook could not be fully restored: '+(error?.message||'page data unavailable'));}
+          if(chosen.kind!=='primary'&&dbHandle){
             needsSave=true;
-            if(chosen.kind==='backup'||chosen.kind==='staging'||chosen.kind==='cache') {
-              try{warnStorage(chosen.kind==='cache'
-                ? 'Recovered notebooks from a verified local cache snapshot'
-                : 'Recovered notebooks from a verified backup snapshot');}catch(_){}
-            }
+            if(chosen.kind==='backup'||chosen.kind==='staging'||chosen.kind==='cache')try{
+              warnStorage(chosen.kind==='cache'?'Recovered notebooks from a verified local cache snapshot':'Recovered notebooks from a verified backup snapshot');
+            }catch(_){}
           }
-          return chosen.record.json;
+          return hydrated;
         }
         if(primary||stage||backup) {
           if(legacy)return null;
@@ -3861,7 +3884,7 @@
             [c.ux,c.uy,c.vx,c.vy,c.length].every(Number.isFinite) && c.length>=0))) throw Error('Invalid cuts');
         return measured({id,kind:shape?'shape':'freehand',tool:s.tool||'pen',color:s.color||PEN_COLORS[0],
           thickness,baseWidth:thickness,opacity:Number.isFinite(s.opacity)?clamp(s.opacity,0,1):1,
-          blendMode:isMarker(s)?'multiply':'source-over',points:shape?[]:s.points.map(p=>({x:p.x,y:p.y,pressure:Number.isFinite(p.pressure)?clamp(p.pressure,0,1):.5,w:positive(p.w)?p.w:thickness})),shape,
+          blendMode:isMarker(s)?'multiply':'source-over',points:shape?[]:s.points.map(p=>({x:p.x,y:p.y,pressure:Number.isFinite(p.pressure)?clamp(p.pressure,0,1):.5,tiltX:Number.isFinite(p.tiltX)?clamp(p.tiltX,-90,90):0,tiltY:Number.isFinite(p.tiltY)?clamp(p.tiltY,-90,90):0,time:Number.isFinite(p.time)?p.time:0,w:positive(p.w)?p.w:thickness})),shape,
           dashed:!!s.dashed,fill:!!s.fill,cuts:s.cuts,createdAt:Number.isFinite(s.createdAt)?s.createdAt:0,autoStraightened:!!s.autoStraightened});
       }
       function normalizeDocument(doc) {
@@ -3955,7 +3978,6 @@
         try {
           const prefs=await withStartupDeadline(readPreferences,1100);
           if (prefs) {
-            state.autoSnap=prefs.autoSnap!==false;
             state.autoStraighten=!!prefs.autoStraighten;
             if(['top','bottom','left','right'].includes(prefs.toolbarDock)) state.toolbarDock=prefs.toolbarDock;
             state.darkMode=!!prefs.darkMode;
@@ -3984,25 +4006,47 @@
         btnUndo.disabled=!state.undoStack.length;
         btnRedo.disabled=!state.redoStack.length;
       }
-      function commit(pages,i) {
+      function makeHistoryEntry(before,after,i,type='page-patch') {
+        if(before.length===after.length&&before.every((page,index)=>page.id===after[index]?.id)){
+          const patches=[];
+          for(let index=0;index<before.length;index++)if(before[index]!==after[index])
+            patches.push({id:before[index].id,before:before[index],after:after[index]});
+          return patches.length?{kind:type,patches,i}:null;
+        }
+        let start=0;
+        while(start<before.length&&start<after.length&&before[start]===after[start])start++;
+        let beforeEnd=before.length,afterEnd=after.length;
+        while(beforeEnd>start&&afterEnd>start&&before[beforeEnd-1]===after[afterEnd-1]){beforeEnd--;afterEnd--;}
+        return {kind:'page-sequence',start,before:before.slice(start,beforeEnd),after:after.slice(start,afterEnd),i};
+      }
+      function applyHistoryEntry(pages,entry,forward) {
+        if(entry.kind==='page-sequence'){
+          const from=forward?entry.before:entry.after,to=forward?entry.after:entry.before;
+          return [...pages.slice(0,entry.start),...to,...pages.slice(entry.start+from.length)];
+        }
+        const replacements=new Map(entry.patches.map(p=>[p.id,forward?p.after:p.before]));
+        return pages.map(page=>replacements.get(page.id)||page);
+      }
+      function commit(pages,i,historyType='page-patch') {
+        const before=state.doc.pages;
         const anchorId=pages[i]?.id;
-        const oldActiveId=state.doc.pages[state.activePageIndex]?.id;
+        const oldActiveId=before[state.activePageIndex]?.id;
         const oldActiveIndex=state.activePageIndex;
-        state.undoStack.push({doc:state.doc,i});
-        if(state.undoStack.length>MAX_UNDO_STEPS) state.undoStack.shift();
+        const entry=makeHistoryEntry(before,pages,i,historyType);
+        if(entry){
+          state.undoStack.push(entry);
+          if(state.undoStack.length>MAX_UNDO_STEPS)state.undoStack.shift();
+        }
         state.redoStack.length=0;
         state.doc={...state.doc,pages};
         reconcilePlayback();
         const activeIndex=oldActiveId?state.doc.pages.findIndex(page=>page.id===oldActiveId):-1;
-        if(activeIndex>=0 && activeIndex!==oldActiveIndex)
+        if(activeIndex>=0&&activeIndex!==oldActiveIndex)
           state.camera.offsetY+=(oldActiveIndex-activeIndex)*STRIDE*state.camera.scale;
         state.activePageIndex=activeIndex>=0?activeIndex:clamp(oldActiveIndex,0,state.doc.pages.length-1);
         clampCameraToPaper();
         if(pageViews.size)refreshPages();
-        cameraFrame();
-        historyButtons();
-        updateAddPageButton();
-        scheduleSave();
+        cameraFrame();historyButtons();updateAddPageButton();scheduleSave();
         const anchorIndex=anchorId?state.doc.pages.findIndex(page=>page.id===anchorId):-1;
         return anchorIndex>=0?anchorIndex:clamp(i,0,state.doc.pages.length-1);
       }
@@ -4179,14 +4223,20 @@
         clearTimeout(straightenTimer);straightenTimer=0;applyPendingWordStraighten();
       }
       function applyHistoryStraighten(pageId,transforms) {
-        for(const stack of [state.undoStack,state.redoStack])for(const entry of stack){
-          const index=entry.doc.pages.findIndex(page=>page.id===pageId);if(index<0)continue;
-          const oldPage=entry.doc.pages[index];let changed=false;
+        const adjust=oldPage=>{
+          if(!oldPage||oldPage.id!==pageId)return oldPage;
+          let changed=false;
           const strokes=oldPage.strokes.map(item=>{
-            const transform=transforms.get(item.id);if(!transform)return item;
-            changed=true;return transformInkItem(item,transform.angle,transform.cx,transform.cy,transform.dy);
+            const t=transforms.get(item.id);if(!t)return item;
+            changed=true;return transformInkItem(item,t.angle,t.cx,t.cy,t.dy);
           });
-          if(changed){const pages=entry.doc.pages.slice();pages[index]={...oldPage,strokes};entry.doc={...entry.doc,pages};}
+          return changed?{...oldPage,strokes}:oldPage;
+        };
+        for(const stack of [state.undoStack,state.redoStack])for(const entry of stack){
+          if(entry.patches)for(const patch of entry.patches){patch.before=adjust(patch.before);patch.after=adjust(patch.after);}
+          else if(entry.kind==='page-sequence'){
+            entry.before=entry.before.map(adjust);entry.after=entry.after.map(adjust);
+          }
         }
       }
       function applyPendingWordStraighten() {
@@ -4249,28 +4299,28 @@
         return index;
       }
       function restoreHistory(redo=false) {
-        if(!ready || exclusive || state.lockedActive || gesture || !notesPanel.hidden)return;
-        flushPaperInput();flushPendingWordStraighten();
-        stopMotion();if(action){cancelAction();return;}
+        if(!ready||exclusive||state.lockedActive||gesture||!notesPanel.hidden)return;
+        flushPaperInput();flushPendingWordStraighten();stopMotion();
+        if(action){cancelAction();return;}
         insertNext=false;
         const from=redo?state.redoStack:state.undoStack;
-        if (!from.length) return;
+        if(!from.length)return;
         clearSelection();
-        const old=state.doc, {doc,i}=from.pop();
-        (redo?state.undoStack:state.redoStack).push({doc:old,i});
-        state.doc=doc;
-        reconcilePlayback();
-        updateAddPageButton();
-        const focus=Math.min(i,doc.pages.length-1);
-        const anchor=doc.pages.findIndex(page=>page.id===old.pages[state.activePageIndex]?.id);
+        const entry=from.pop(),oldPages=state.doc.pages,oldActiveId=oldPages[state.activePageIndex]?.id;
+        const pages=applyHistoryEntry(oldPages,entry,redo);
+        (redo?state.undoStack:state.redoStack).push(entry);
+        state.doc={...state.doc,pages};reconcilePlayback();updateAddPageButton();
+        const anchor=oldActiveId?pages.findIndex(page=>page.id===oldActiveId):-1;
         if(anchor>=0)state.camera.offsetY+=(state.activePageIndex-anchor)*STRIDE*state.camera.scale;
-        if(anchor<0 || (!pageViews.has(focus) && i>=old.pages.length))state.camera.offsetY=cameraLimits().maxY-focus*STRIDE*state.camera.scale;
+        else{
+          const focus=clamp(entry.i,0,pages.length-1);
+          state.camera.offsetY=cameraLimits().maxY-focus*STRIDE*state.camera.scale;
+        }
         applyCameraTransform();
-        for(const idx of pageViews.keys()) if(old.pages[idx]!==doc.pages[idx]) renderBase(idx);
+        for(const idx of pageViews.keys())if(oldPages[idx]!==pages[idx])renderBase(idx);
         historyButtons();
         if(state.paperMenuOpen)syncPaperPicker();else renderSubToolbar();
-        scheduleSave();
-        showToast(redo?'Redo':'Undo');
+        scheduleSave();showToast(redo?'Redo':'Undo');
       }
       function undo(){ restoreHistory(false); }
       function redo(){ restoreHistory(true); }
@@ -4322,7 +4372,7 @@
         const at=(x,y)=>project(i,framePoint(f,x,y));
         const handles=f.line ? {start:at(-w,0),end:at(w,0)} :
           {nw:at(-w,-h),ne:at(w,-h),se:at(w,h),sw:at(-w,h)};
-        const top=state.toolbarDock==='top'?Math.min(innerHeight*.38,action?.toolbarBottom ?? toolbarContainer.getBoundingClientRect().bottom):0;
+        const top=state.toolbarDock==='top'?Math.min(innerHeight*.38,action?.toolbarBottom ?? toolbarBottomCache):0;
         const midPoint=at(0,0);
         const sign=Math.cos(f.angle)<0 ? 1 : -1;
         let best=null;
@@ -4339,7 +4389,19 @@
       function showSelection(f=state.selection?.frame) {
         overlay.replaceChildren();
         lassoActions.classList.remove('visible');
-        if(!f || !state.selection) return;
+        const pasteButton=document.getElementById('lasso-paste-btn');
+        if(pasteButton)pasteButton.hidden=!selectionClipboard;
+        if(!f || !state.selection){
+          if(selectionClipboard&&!action&&!gesture){
+            for(const element of lassoActions.querySelectorAll('.lasso-label,.lasso-swatch,.divider,.lasso-btn:not(#lasso-paste-btn)'))element.hidden=true;
+            lassoActions.classList.add('visible');
+            const w=lassoActions.offsetWidth,h=lassoActions.offsetHeight;
+            lassoActions.style.transform=`translate3d(${clamp((innerWidth-w)/2,6,Math.max(6,innerWidth-w-6))}px,${Math.max(8,innerHeight-h-72)}px,0)`;
+          }
+          return;
+        }
+        for(const element of lassoActions.querySelectorAll('.lasso-btn'))element.hidden=false;
+        if(pasteButton)pasteButton.hidden=!selectionClipboard;
         const {i}=state.selection;
         const {handles,root,midPoint,top}=screenControls(i,f);
         const pts=Object.values(handles), range=bounds(pts);
@@ -4347,7 +4409,7 @@
         const xy=p=>p.x+','+p.y;
         const blue='#007AFF';
         if(!f.line) svgNode('polygon',{points:pts.slice(0,4).map(xy).join(' '),
-          stroke:blue,'stroke-width':1.3,'stroke-dasharray':'5 4',fill:'rgba(0,122,255,.035)'},overlay);
+          stroke:blue,'stroke-width':1.3,'stroke-dasharray':'5 4',fill:'rgba(0,122,255,.035)',class:'selection-outline'},overlay);
         svgNode('line',{x1:root.x,y1:root.y,x2:handles.rotate.x,y2:handles.rotate.y,stroke:blue,'stroke-width':1.4},overlay);
         for(const [name,p] of Object.entries(handles)) {
           const rot=name==='rotate';
@@ -4358,7 +4420,7 @@
         }
         if (action || gesture || momentumFrame || zoomAnimationFrame) return;
         const canRecolor=selectedItems().some(item=>!item.image && !item.audio && !item.link);
-        for(const element of lassoActions.querySelectorAll('.lasso-swatch,.divider'))element.hidden=!canRecolor;
+        for(const element of lassoActions.querySelectorAll('.lasso-label,.lasso-swatch,.divider'))element.hidden=!canRecolor;
         lassoActions.classList.add('visible');
         const barW=lassoActions.offsetWidth, barH=lassoActions.offsetHeight;
         const x=clamp(midPoint.x-barW/2,6,innerWidth-barW-6);
@@ -4408,7 +4470,7 @@
         const p=screenToPage(screen.x,screen.y,sel.i);
         const f=sel.frame,q=rotate(delta(p,f.c),-f.angle), tol=8/state.camera.scale;
         if (Math.abs(q.x)>f.w/2+tol || Math.abs(q.y)>f.h/2+tol) return null;
-        // A snapped shape can be moved by its stroke while the pen stays active.
+        // A shape can be moved by its stroke while the pen stays active.
         // Its empty middle is still available for handwriting.
         if (state.tool==='pen' || state.tool==='highlighter') {
           return selectedItems().some(s=>hitItem(s,p,tol))?'move':null;
@@ -4421,36 +4483,17 @@
           selectItems(a.i,hit?[hit]:[]);
           return;
         }
-        const poly=a.points, b=bounds(poly);
+        const poly=a.points,b=bounds(poly);
         const selected=state.doc.pages[a.i].strokes.filter(item=>{
-          if(!bboxIntersectsBBox(b,item.bbox)) return false;
-          if(item.image || item.link || item.audio) {
-            const corners=objectCorners(item);
-            if(corners.some(p=>pointInPolygon(p.x,p.y,poly)) || poly.some(p=>pointInPolygon(p.x,p.y,corners))) return true;
-            const crosses=(p1,p2,q1,q2)=>{
-              const orient=(x,y,z)=>(y.x-x.x)*(z.y-x.y)-(y.y-x.y)*(z.x-x.x);
-              const a1=orient(p1,p2,q1),a2=orient(p1,p2,q2),b1=orient(q1,q2,p1),b2=orient(q1,q2,p2);
-              return a1*a2<=0 && b1*b2<=0;
-            };
-            for(let j=0;j<poly.length;j++) for(let k=0;k<4;k++)
-              if(crosses(poly[j],poly[(j+1)%poly.length],corners[k],corners[(k+1)%4])) return true;
-            return false;
-          }
-          let total=0,hits=0;
-          for (const pts of pathsFor(item)) {
-            if(pts.length===1) return !erasedAt(item,pts[0]) && pointInPolygon(pts[0].x,pts[0].y,poly);
-            for(let j=1;j<pts.length;j++) {
-              const a=pts[j-1], z=pts[j], len=distance(a,z);
-              const count=Math.max(1,Math.ceil(len/12));
-              for(let t=0;t<count;t++) {
-                const q=plus(a,delta(z,a),(t+.5)/count);
-                if (erasedAt(item,q)) continue;
-                total+=len/count;
-                if (pointInPolygon(q.x,q.y,poly)) hits+=len/count;
-              }
-            }
-          }
-          return total>0 && hits>=total*.35;
+          const itemBox=item.bbox||itemBounds(item);
+          if(!bboxIntersectsBBox(b,itemBox))return false;
+          const centerInside=pointInPolygon((itemBox.minX+itemBox.maxX)/2,(itemBox.minY+itemBox.maxY)/2,poly);
+          if(centerInside)return true;
+          const object=item.image||item.link||item.audio;
+          const paths=object?[objectCorners(item)]:pathsFor(item);
+          let total=0,inside=0;
+          for(const pts of paths)for(const q of pts){total++;if(pointInPolygon(q.x,q.y,poly))inside++;}
+          return total>0&&inside/total>=.5;
         });
         selectItems(a.i,selected);
       }
@@ -4469,7 +4512,7 @@
         }
         const factor=scaleInk?sx:1;
         out.thickness=out.baseWidth=item.thickness*factor;
-        if(!s) out.points=item.points.map(p=>({...map(p),pressure:p.pressure??.5,w:(p.w||item.thickness)*factor}));
+        if(!s) out.points=item.points.map(p=>({...p,...map(p),pressure:p.pressure??.5,w:(p.w||item.thickness)*factor}));
         else if(straight(s)) {
           const [a,b]=endpoints(s).map(map);
           out.shape={...s,x1:a.x,y1:a.y,x2:b.x,y2:b.y};
@@ -4494,7 +4537,7 @@
         const f=a.frame, mode=a.mode;
         let pivot=f.c, sx=1,sy=1,turn=0,offset=point(0,0);
         const by=delta(p,a.start);
-        if(mode==='move') offset=constrainMove(a.box,by);
+        if(mode==='move') offset=by;
         else if(mode==='rotate') {
           turn=angleOf(pivot,p)-angleOf(pivot,a.start);
           turn=magnet(f.angle+turn,4)-f.angle;
@@ -4520,22 +4563,49 @@
           return plus(plus(pivot,rotate(point(local.x*sx,local.y*sy),f.angle+turn)),offset);
         };
         const items=a.items.map(s=>mapItem(s,map,sx,sy,turn,f.group));
-        return bboxIntersectsBBox(boxOf(items),paperBounds)?items:a.items;
+        return mode==='move'||bboxIntersectsBBox(boxOf(items),paperBounds)?items:a.items;
       }
       function withReplacements(i,items) {
         const byId=new Map(items.map(s=>[s.id,s])), page=state.doc.pages[i];
         return {...page,strokes:page.strokes.map(s=>byId.get(s.id)||s)};
       }
       function previewTransform(a) {
-        if(a.distance<2 && a.draft===a.items) return;
-        const items=a.distance<2?a.items:transformDraft(a,a.last);
-        const b=boxOf(items);
-        a.draft=items;
-        const overrides=new Map(items.map(s=>[s.id,s]));
-        renderBase(a.i,state.doc.pages[a.i],mergeBBox(a.lastBox||a.box,b),overrides);
-        a.lastBox=b;
+        if(a.distance<2&&a.draft===a.items){if(a.globalDrag){paintGlobalDrag(a);updateDragTarget(a);}return;}
+        const previous=a.lastBox||a.box,items=a.distance<2?a.items:transformDraft(a,a.last),b=boxOf(items);
+        a.draft=items;a.lastBox=b;
+        if(a.globalDrag){paintGlobalDrag(a);updateDragTarget(a);showSelection(selectionFrame(items));return;}
+        const overrides=new Map(items.map(item=>[item.id,item]));
+        renderBase(a.i,state.doc.pages[a.i],mergeBBox(previous,b),overrides);
         showSelection(selectionFrame(items));
       }
+
+      function finishSelectionDrag(a){
+        updateDragTarget(a);
+        const target=a.targetIndex;
+        if(target<0||target>=state.doc.pages.length){clearGlobalDrag(a,true);selectItems(a.i,a.items);return;}
+        if(target===a.i&&a.distance<2){clearGlobalDrag(a,true);selectItems(a.i,a.items);return;}
+        if(target===a.i){
+          const shift=constrainMove(boxOf(a.draft),point(0,0));
+          const finalItems=a.draft.map(item=>mapItem(item,p=>plus(p,shift),1,1,0,true));
+          const next=withReplacements(a.i,finalItems);
+          clearGlobalDrag(a,false);replacePage(a.i,next,mergeBBox(a.box,boxOf(finalItems)),true);
+          selectItems(a.i,finalItems);return;
+        }
+        const deltaPages=(a.i-target)*STRIDE;
+        const mapped=a.draft.map(item=>mapItem(item,p=>point(p.x,p.y+deltaPages),1,1,0,true));
+        const shift=constrainMove(boxOf(mapped),point(0,0));
+        const moved=mapped.map(item=>mapItem(item,p=>plus(p,shift),1,1,0,true));
+        const pages=state.doc.pages.slice(),source=pages[a.i],destination=pages[target];
+        const ids=new Set(a.items.map(item=>item.id));
+        pages[a.i]={...source,strokes:source.strokes.filter(item=>!ids.has(item.id))};
+        pages[target]={...destination,autoPage:false,strokes:[...destination.strokes,...moved]};
+        clearGlobalDrag(a,false);
+        const index=commit(pages,target,'cross-page-move');
+        if(pageViews.has(a.i))renderBase(a.i,pages[a.i]);
+        if(pageViews.has(target))renderBase(target,pages[target]);
+        selectItems(index,moved);showToast('Moved to page '+(index+1));
+      }
+
       function updateSelected(change) {
         if (!state.selection || action) return;
         const {i}=state.selection, before=selectedItems(), after=before.map(change);
@@ -4552,13 +4622,75 @@
         if(state.tool==='shapes') renderSubToolbar();
       }
       function duplicateSelection() {
-        if(!state.selection || action || gesture) return;
-        const {i}=state.selection, page=state.doc.pages[i], items=selectedItems();
-        const b=boxOf(items);
-        const d=constrainMove(b,point(b.maxX+24>PAGE_W?-24:24,b.maxY+24>PAGE_H?-24:24));
+        if(!state.selection||action||gesture)return;
+        const {i}=state.selection,page=state.doc.pages[i],items=selectedItems(),b=boxOf(items);
+        const d=constrainMove(b,point(b.maxX+20>PAGE_W?-20:20,b.maxY+20>PAGE_H?-20:20));
         const copies=items.map(item=>({...mapItem(item,p=>plus(p,d)),id:uid('st')}));
-        replacePage(i,{...page,strokes:page.strokes.concat(copies)},boxOf(copies));
-        selectItems(i,copies);
+        replacePage(i,{...page,strokes:page.strokes.concat(copies)},boxOf(copies));selectItems(i,copies);
+      }
+      function copySelection(){
+        if(!state.selection||action||gesture)return;
+        selectionClipboard={items:selectedItems().map(item=>({...item})),sourcePageId:state.doc.pages[state.selection.i].id};
+        pasteArmed=false;showSelection();showToast('Copied · tap Paste, then a page');
+      }
+      function cutSelection(){
+        if(!state.selection||action||gesture)return;
+        copySelection();deleteSelection();pasteArmed=true;showSelection();showToast('Cut · tap a page to paste');
+      }
+      function armPaste(){
+        if(!selectionClipboard)return;
+        pasteArmed=true;showToast('Tap the page where you want to paste');
+      }
+      function pasteClipboardAt(i,p){
+        if(!selectionClipboard||!state.doc.pages[i]||!inside(p,paperBounds))return false;
+        const items=selectionClipboard.items,b=boxOf(items),offset=constrainMove(b,point(p.x-(b.minX+b.maxX)/2,p.y-(b.minY+b.maxY)/2));
+        const copies=items.map(item=>({...mapItem(item,q=>plus(q,offset),1,1,0,true),id:uid('st')}));
+        const page=state.doc.pages[i];replacePage(i,{...page,autoPage:false,strokes:page.strokes.concat(copies)},boxOf(copies));
+        pasteArmed=false;selectItems(i,copies);return true;
+      }
+      function adjustSelectionWidth(factor){
+        updateSelected(item=>{
+          if(item.image||item.audio||item.link)return item;
+          const width=clamp(item.thickness*factor,.5,50),ratio=width/Math.max(.01,item.thickness);
+          return measured({...item,thickness:width,baseWidth:width,points:item.points?.map(p=>({...p,w:(p.w||item.thickness)*ratio}))});
+        });
+      }
+      function reorderSelection(front){
+        if(!state.selection||action||gesture)return;
+        const {i,ids}=state.selection,page=state.doc.pages[i];
+        const selected=page.strokes.filter(item=>ids.has(item.id)),rest=page.strokes.filter(item=>!ids.has(item.id));
+        const strokes=front?[...rest,...selected]:[...selected,...rest];
+        replacePage(i,{...page,strokes},boxOf(selected));selectItems(i,selected);
+      }
+      function selectionAxisAngle(items){
+        if(items.length===1){
+          const item=items[0];
+          if(item.shape&&straight(item.shape)){const [a,b]=endpoints(item.shape);return angleOf(a,b);}
+          const object=item.image||item.link||item.audio;if(object)return object.rotation||0;
+          if(item.shape)return item.shape.angle||0;
+        }
+        const points=[];
+        for(const item of items){
+          const object=item.image||item.link||item.audio;
+          if(object)points.push(...objectCorners(item));
+          else for(const path of pathsFor(item))points.push(...path);
+        }
+        if(points.length<2)return 0;
+        const c=center(bounds(points));let xx=0,yy=0,xy=0;
+        for(const p of points){const x=p.x-c.x,y=p.y-c.y;xx+=x*x;yy+=y*y;xy+=x*y;}
+        if(Math.abs(xx-yy)+Math.abs(2*xy)<(xx+yy)*.035)return 0;
+        let angle=.5*Math.atan2(2*xy,xx-yy);
+        while(angle>Math.PI/2)angle-=Math.PI;
+        while(angle< -Math.PI/2)angle+=Math.PI;
+        return angle;
+      }
+      function straightenSelection(){
+        if(!state.selection||action||gesture)return;
+        const items=selectedItems(),c=center(boxOf(items)),angle=selectionAxisAngle(items);
+        if(Math.abs(angle)<.001)return;
+        const after=items.map(item=>mapItem(item,p=>plus(c,rotate(delta(p,c),-angle)),1,1,-angle,false));
+        const index=replacePage(state.selection.i,withReplacements(state.selection.i,after),mergeBBox(boxOf(items),boxOf(after)));
+        selectItems(index,after);
       }
 
       // Object erasing tests actual paths and fills. Precision erasing splits
@@ -4714,15 +4846,18 @@
         frameId=0;
         if(cameraDirty) applyCameraTransform();
         const a=action;
-        if(!a || !a.changedSinceFrame)return;
+        if(!a)return;
+        if(!a.changedSinceFrame&&!(a.kind==='edit'&&a.globalDrag))return;
         a.changedSinceFrame=false;
         switch(a.kind) {
           case 'erase': eraseBatch(a); break;
-          case 'edit': previewTransform(a); break;
+          case 'edit':
+            previewTransform(a);
+            if(a.globalDrag&&updateDragAutoScroll(a)){previewTransform(a);requestFrame();}
+            break;
           case 'loop': paintLoop(a); break;
           case 'ink':
-            if (!a.snap) processInk(a);
-            else adjustSnap(a);
+            processInk(a);
             paintPreview(a);
             break;
           case 'stamp':
@@ -4778,58 +4913,21 @@
         // Round stored samples, retaining subpixel resolution without bloating storage.
         const round=n=>Math.round(n*100)/100;
         const pressure=Number.isFinite(q.pressure)?clamp(q.pressure,0,1):(item.points[item.points.length-1]?.pressure??.5);
-        item.points.push({x:round(p.x),y:round(p.y),pressure:Math.round(pressure*1000)/1000,w:round(p.w)});
+        item.points.push({x:round(p.x),y:round(p.y),pressure:Math.round(pressure*1000)/1000,tiltX:clamp(Number(q.tiltX)||0,-90,90),tiltY:clamp(Number(q.tiltY)||0,-90,90),time:Number.isFinite(q.t)?q.t:performance.now(),w:round(p.w)});
         const pad=w+3;
         item.bbox=mergeBBox(item.bbox,{minX:p.x-pad,minY:p.y-pad,maxX:p.x+pad,maxY:p.y+pad});
       }
       function processInk(a,final=false) {
         for(;a.processed<a.raw.length;a.processed++) addInkPoint(a,a.raw[a.processed]);
         if(final)addInkPoint(a,a.raw[a.raw.length-1]||{...a.last,t:performance.now()},true);
-        if(!a.recognize || a.raw.length>4096){a.recognize=false;clearTimeout(a.timer);a.raw.length=0;a.processed=0;}
-      }
-      function beginDwell(a,p) {
-        if(!a.recognize || a.snap || a.ending)return;
-        if(a.anchor && distance(a.anchor,p)*state.camera.scale<=DWELL_RADIUS_PX) return;
-        a.anchor=p;
-        clearTimeout(a.timer);
-        a.timer=setTimeout(()=>{
-          if(action!==a || gesture || a.raw.length<2 || a.raw.length>4096)return;
-          const shape=classifyShape(a.raw);
-          if(!shape) return;
-          hideTail();
-          a.item=measured({...a.item,kind:'shape',shape,points:[]});
-          a.snap={original:a.item,at:a.last,center:selectionFrame([a.item]).c};
-          a.changedSinceFrame=true;
-          requestFrame();
-          const names={arrow:shape.double?'Double arrow':'Arrow',line:'Line',rect:shape.width===shape.height?'Square':'Rectangle',
-            ellipse:shape.rx===shape.ry?'Circle':'Oval',polygon:shape.points?.length===3?'Triangle':'Polygon'};
-          showToast(names[shape.type]+' snapped');
-        },DWELL_MS);
-      }
-      function adjustSnap(a) {
-        const {original,at,center:c}=a.snap, s=original.shape;
-        const shift=delta(a.last,at);
-        if(distance(at,a.last)*state.camera.scale<3) {a.item=original;return;}
-        if(straight(s)) {
-          // Move relative to the hold position, which may be on an arrow wing.
-          const [p,q]=endpoints(s), fromStart=distance(p,at)<distance(q,at);
-          const tip=plus(fromStart?p:q,shift);
-          if (distance(fromStart?q:p,tip)<5) return;
-          let shape=makeLine(fromStart?q:p,tip,s.type==='arrow',s.double);
-          if(fromStart) shape={...shape,x1:shape.x2,y1:shape.y2,x2:shape.x1,y2:shape.y1};
-          a.item=measured({...original,shape});
-        } else {
-          const factor=clamp(distance(c,a.last)/Math.max(1,distance(c,at)),.14,6);
-          a.item=mapItem(original,p=>plus(c,delta(p,c),factor),factor,factor);
-        }
       }
       function cancelAction() {
         const a=action;
         if(!a)return;
         action=null;
-        clearTimeout(a.timer);
         hideTail();retirePreview();updateCursor();
-        if(a.kind==='erase' || a.kind==='edit') renderBase(a.i);
+        if(a.globalDrag)clearGlobalDrag(a,true);
+        else if(a.kind==='erase'||a.kind==='edit')renderBase(a.i);
         if(a.kind==='stamp') insertNext=a.armed;
         state.selection=a.restoreSelection;
         showSelection();
@@ -4837,6 +4935,10 @@
       }
 
       function startAction(e) {
+        if(pasteArmed&&e.pointerType==='pen'){
+          const target=getCanvasCoordinates(e);
+          if(state.doc.pages[target.pageIdx]&&ensurePageView(target.pageIdx)&&pasteClipboardAt(target.pageIdx,target))return;
+        }
         const screen=viewportPoint(e.clientX,e.clientY);
         const handle=state.tool==='eraser'?null:selectionTarget(screen);
         const pt=getCanvasCoordinates(e,handle?state.selection.i:undefined);
@@ -4857,8 +4959,9 @@
             if(hit) selectItems(i,[hit]);
             const items=selectedItems();
             Object.assign(a,{kind:'edit',mode:handle||'move',frame:state.selection.frame,items,box:boxOf(items),draft:items,
-              toolbarBottom:toolbarContainer.getBoundingClientRect().bottom});
+              toolbarBottom:toolbarBottomCache,screen});
             lassoActions.classList.remove('visible');
+            if(a.mode==='move')beginGlobalDrag(a);
             requestFrame();
             return;
           }
@@ -4869,8 +4972,8 @@
             selectItems(i,[image]);
             const items=selectedItems();
             Object.assign(a,{kind:'edit',mode:'move',frame:state.selection.frame,items,box:boxOf(items),draft:items,
-              toolbarBottom:toolbarContainer.getBoundingClientRect().bottom});
-            lassoActions.classList.remove('visible');
+              toolbarBottom:toolbarBottomCache,screen});
+            lassoActions.classList.remove('visible');beginGlobalDrag(a);
             requestFrame();
             return;
           }
@@ -4890,8 +4993,8 @@
           if(a.restoreSelection) renderSubToolbar();
           putPreview(i);
         } else {
-          Object.assign(a,{kind:'ink',item:makeItem(tool,state[tool]),raw:[{x:pt.x,y:pt.y,t:e.timeStamp,pressure:e.pressure}],
-            processed:0,recognize:state.autoSnap,
+          Object.assign(a,{kind:'ink',item:makeItem(tool,state[tool]),raw:[{x:pt.x,y:pt.y,t:e.timeStamp,time:e.timeStamp,pressure:e.pressure,tiltX:e.tiltX||0,tiltY:e.tiltY||0}],
+            processed:0,
             smooth:tool==='pen'?BEAUTIFY_LEVELS.find(l=>l.id===state.pen.beautify).factor:1});
           putPreview(i,tool==='highlighter');
           // Materialize the pointerdown sample and paint its cap synchronously.
@@ -4899,20 +5002,19 @@
           processInk(a);
           paintPreview(a);
           a.changedSinceFrame=false;
-          beginDwell(a,pt);
         }
         requestFrame();
       }
       function ingest(a,e) {
         if(!Number.isFinite(e.clientX)||!Number.isFinite(e.clientY))return;
+        a.screen=viewportPoint(e.clientX,e.clientY);a.clientX=e.clientX;a.clientY=e.clientY;
         let p=getCanvasCoordinates(e,a.i);
         if(a.kind!=='edit') p=point(clamp(p.x,0,PAGE_W),clamp(p.y,0,PAGE_H));
         if(!Number.isFinite(p.x)||!Number.isFinite(p.y)||distance(p,a.last)<.005)return;
         a.last=p;
         a.distance=Math.max(a.distance,distance(p,a.start)*state.camera.scale);
-        if(a.kind==='ink' && !a.snap) {
-          a.raw.push({x:p.x,y:p.y,t:e.timeStamp,pressure:e.pressure});
-          a.dwellPoint=p;
+        if(a.kind==='ink') {
+          a.raw.push({x:p.x,y:p.y,t:e.timeStamp,time:e.timeStamp,pressure:e.pressure,tiltX:e.tiltX||0,tiltY:e.tiltY||0});
         } else if(a.kind==='erase') a.pending.push(p);
         else if(a.kind==='loop' && distance(a.points[a.points.length-1],p)*state.camera.scale>=2) a.points.push(p);
         a.changedSinceFrame=true;
@@ -4920,19 +5022,18 @@
       function collectSamples(a,e) {
         a.lock=e.shiftKey;
         let samples;
-        if(a.kind!=='edit' && a.kind!=='stamp' && !a.snap){
+        if(a.kind!=='edit' && a.kind!=='stamp'){
           try{samples=e.getCoalescedEvents?.();}catch(_){samples=null;}
         }
         if(!samples?.length)samples=[e];
         for(const sample of samples)ingest(a,sample);
         // Some browsers omit the dispatch endpoint from the coalesced list.
         if(samples[samples.length-1]!==e)ingest(a,e);
-        if(a.dwellPoint){beginDwell(a,a.dwellPoint);a.dwellPoint=null;}
       }
       function finishAction(e) {
         const a=action;
         if(!a || a.id!==e.pointerId) return;
-        a.ending=true;clearTimeout(a.timer);
+        a.ending=true;
         collectSamples(a,e);
         hideTail();
         if(a.kind==='edit' && a.changedSinceFrame) previewTransform(a);
@@ -4951,7 +5052,6 @@
           else if(tappedObject?.audio) playAudioItem(tappedObject);
         } else {
           if(a.kind==='stamp') updateStamp(a);
-          else if(a.snap) adjustSnap(a);
           else processInk(a,true);
           let item=measured({...a.item,createdAt:Date.now()});
           if(item.shape && straight(item.shape) && distance(...endpoints(item.shape))<2) return;
@@ -5288,7 +5388,7 @@
         const c=state.camera,oldFit=metrics.fit;
         const zoom=c.scale/oldFit;
         const anchor=screenToWorld(metrics.width/2,metrics.height/2);
-        metrics=fresh;
+        metrics=fresh;measureToolbarHeight();
         c.scale=clamp(metrics.fit*zoom,MIN_ZOOM*metrics.fit,MAX_ZOOM*metrics.fit);
         c.offsetX=metrics.width/2-anchor.x*c.scale;
         c.offsetY=metrics.height/2-anchor.y*c.scale;
@@ -5865,12 +5965,6 @@
         fillSwitch.title=canFill?'Translucent fill':'Fill is available for closed shapes';
         const footer=panel.querySelector('.shape-footer');
         footer.querySelector('span').textContent=active?'Drag to move · Use handles to resize or rotate':'Tap to insert · Drag to draw';
-        const snap=toggleButton(footer,'Pen auto-snap',state.autoSnap,()=>{
-          state.autoSnap=!state.autoSnap;
-          snap.setAttribute('aria-checked',String(state.autoSnap));
-          savePreferences();
-        });
-        snap.title='Hold the pen still for 450 ms to snap a drawing';
       }
       function setNotesPanelOpen(open) {
         if(open){closeMore();closePaper();stopMotion();forgetFingers();}
@@ -6622,7 +6716,15 @@
         renderSubToolbar();
         showToast((index===before?'Added page ':'Page ')+(index+1));
       };
+      document.getElementById('lasso-cut-btn').onclick=cutSelection;
+      document.getElementById('lasso-copy-btn').onclick=copySelection;
+      document.getElementById('lasso-paste-btn').onclick=armPaste;
       document.getElementById('lasso-duplicate-btn').onclick=duplicateSelection;
+      document.getElementById('lasso-thinner-btn').onclick=()=>adjustSelectionWidth(.85);
+      document.getElementById('lasso-thicker-btn').onclick=()=>adjustSelectionWidth(1.18);
+      document.getElementById('lasso-front-btn').onclick=()=>reorderSelection(true);
+      document.getElementById('lasso-back-btn').onclick=()=>reorderSelection(false);
+      document.getElementById('lasso-straighten-btn').onclick=straightenSelection;
       document.getElementById('lasso-delete-btn').onclick=deleteSelection;
       document.querySelectorAll('.lasso-swatch').forEach(b=>{
         b.onclick=()=>updateSelected(item=>{
